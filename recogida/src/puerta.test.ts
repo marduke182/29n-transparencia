@@ -97,6 +97,39 @@ describe('busqueda-completa', () => {
     expect(busquedasDeSesion(ej, 'busqueda-reintento')).toEqual({ ilegibles: [] });
   });
 
+  it('records a source refused by the search tool for the four parties as a block, without a retry; a paraphrase stays a gap', () => {
+    const psoe = join(ej, 'equidad', 'causas.psoe.json');
+    writeFileSync(psoe, readFileSync(`${psoe}.error.txt`, 'utf8').replace(/\]\}\n$/, '\n'));
+    rmSync(`${psoe}.error.txt`);
+    const rechazo = "API Error 400: The following domains are not accessible to our user agent: ['medio.es']";
+    const respuesta = (texto: string) => {
+      const d = JSON.parse(readFileSync(join(ej, 'descubrir.json'), 'utf8')) as { tareas_busqueda: { busquedas: { partido: string; texto: string }[] }[] };
+      return { emisor: 'medio', candidatos: [{ url: 'https://medio.es/a', titulo: 'a', fecha: FECHA, partidos: ['pp'] }], consultas: d.tareas_busqueda[0]!.busquedas.map((b) => ({ partido: b.partido, texto: b.texto, estado: 'error', resultados: 0, subconsultas: [], nota: texto, error: texto })), nota: '' };
+    };
+    // The model's own Spanish wording (la-razon, 13 Nov 2026): four gaps, one retry of that source.
+    escribir(join(ej, 'busqueda', 'medio.json'), respuesta('API Error 400: el dominio medio.es no es accesible para el user agent de la búsqueda.'));
+    expect(glue('busqueda-completa', '--preparar-reintento').codigo).toBe(3);
+    expect(existsSync(join(ej, 'busqueda-bloqueadas.txt'))).toBe(false);
+    expect(existsSync(join(raiz, 'cache', 'bloqueados.json'))).toBe(false);
+    // The tool's error, verbatim, for the four: complete, no retry, recorded for the guide and the next days.
+    escribir(join(ej, 'busqueda', 'medio.json'), respuesta(rechazo));
+    escribir(join(raiz, 'cache', 'bloqueados.json'), { 'medio.es': { fecha: FECHA, estado_http: 403, motivo: 'HTTP 403', url: 'https://medio.es/' } });
+    const r = glue('busqueda-completa');
+    expect(r, r.salida).toMatchObject({ codigo: 0 });
+    expect(r.salida).toContain('bloqueada por el buscador: busqueda/medio.json (medio.es)');
+    expect(readFileSync(join(ej, 'busqueda-bloqueadas.txt'), 'utf8')).toBe(`- busqueda/medio.json: el buscador de Claude no puede acceder a medio.es en las cuatro consultas; no se reintenta ni se sortea: ${rechazo}\n`);
+    const bloqueados = JSON.parse(readFileSync(join(raiz, 'cache', 'bloqueados.json'), 'utf8'));
+    expect(Object.keys(bloqueados)).toEqual(['buscador:medio.es', 'medio.es']);
+    expect(bloqueados['buscador:medio.es']).toEqual({ fecha: FECHA, estado_http: 400, motivo: `el buscador de Claude no puede acceder a medio.es: ${rechazo}`, url: 'https://medio.es/', tipo: 'buscador' });
+    expect(JSON.parse(readFileSync(join(ej, 'bloqueos-guia.json'), 'utf8'))).toEqual({
+      'buscador:medio.es': { tipo: 'buscador', host: 'medio.es', consultado: FECHA, url: 'https://medio.es/', evidencia: rechazo, estado_http: 400, primera: true },
+    });
+    // Nothing from that source counts for any party: its candidate is not fetched.
+    escribir(join(raiz, 'sitio', 'apps', '29n', 'src', 'data', 'fuentes.json'), { emisores: [{ id: 'medio', nombre: 'Medio', hosts: ['medio.es'], tipo: 'medio' }] });
+    expect(glue('candidatos-busqueda')).toMatchObject({ codigo: 0 });
+    expect(JSON.parse(readFileSync(join(ej, 'descubrir.busqueda.json'), 'utf8')).candidatos).toEqual([]);
+  });
+
   it('does not offer a retry for gaps another session cannot fix', () => {
     const tareas = JSON.parse(readFileSync(join(ej, 'equidad-tareas.json'), 'utf8')) as unknown[];
     escribir(join(ej, 'equidad-tareas.json'), tareas.slice(0, 3));

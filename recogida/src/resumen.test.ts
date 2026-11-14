@@ -168,4 +168,17 @@ describe('atrasos y fuentes que bloquean', () => {
     expect(literalMd('<b>[x](y)</b> *a* `c` | ~d~ \u0007')).toBe('\\<b\\>\\[x\\](y)\\</b\\> \\*a\\* \\`c\\` \\| \\~d\\~  ');
     expect(texto).toContain('### Ya no bloquean (revisar a mano: el bloqueo no se quita solo)\n\n- el-pais: https://elpais.com/robots.txt');
   });
+
+  it('lista aparte los dominios que rechazan al buscador de Claude, con el error tal cual', () => {
+    const vacio = { fecha: '2026-11-13', nuevos: [], actualizados: [], ya_registrados: [], sin_registrar: [], ya_no_bloquean: [], sin_comprobar: [] };
+    const evidencia = "API Error 400: The following domains are not accessible to our user agent: ['atresplayer.com']";
+    const texto = resumen({
+      ...structuredClone(entrada),
+      bloqueos: { ...vacio, sin_registrar: [{ host: 'atresplayer.com', tipo: 'buscador', evidencia, motivo: 'para revisar', primera: true, id: 'atresplayer' }] },
+    });
+    expect(texto).toContain(
+      "### Dominios que rechazan al buscador de Claude, para revisar (sus búsquedas no se hacen ni se sortean, igual para los cuatro partidos; no se escriben solos en fuentes.json)\n\n- atresplayer (atresplayer.com): API Error 400: The following domains are not accessible to our user agent: \\['atresplayer.com'\\]; primera vez\n",
+    );
+    expect(texto).not.toMatch(/robots\.txt encontrado hoy|Bloqueos antibots/);
+  });
 });

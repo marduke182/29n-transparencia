@@ -44,6 +44,8 @@ import {
   busquedasRegistradas,
   RESULTADOS_SATURACION,
   marcarBloqueadas,
+  marcarBloqueadasBuscador,
+  textoBuscador,
   sondear,
   urlsPermitidas,
   urlsSondeo,
@@ -681,6 +683,12 @@ describe('informe', () => {
     expect(texto).toContain('### Problemas de citas nuevos (0)');
     expect(texto.endsWith('\n')).toBe(true);
   });
+
+  it('lists the sources the search tool refused, as busqueda-completa wrote them', () => {
+    expect(informe({ fecha: FECHA, etapas: '' })).toContain('### Fuentes cuyo dominio rechaza al buscador de Claude (bloqueo respetado: ni se reintenta ni se sortea, igual para los cuatro partidos) (0)\n\n_Ninguna._');
+    const linea = "- busqueda/rtve.json: el buscador de Claude no puede acceder a rtve.es en las cuatro consultas; no se reintenta ni se sortea: API Error 400: The following domains are not accessible to our user agent: ['rtve.es']";
+    expect(informe({ fecha: FECHA, etapas: '', bloqueadasBuscador: `${linea}\n` })).toContain(`igual para los cuatro partidos) (1)\n\n${linea}\n`);
+  });
 });
 
 describe('prompts of agentes/08-diario.md', () => {
@@ -693,6 +701,9 @@ describe('prompts of agentes/08-diario.md', () => {
     expect(Object.keys(salida.agentes)).toEqual(['buscador-fuente', 'buscador-equidad']);
     expect(textos.every((t) => t.length > 200 && !t.includes('{{'))).toBe(true);
     expect(salida.agentes['buscador-fuente']!.prompt).toContain('returns 10 or more results');
+    // The tool's error copied verbatim, so a search-tool refusal can be checked without trusting the model's wording.
+    expect(salida.agentes['buscador-fuente']!.prompt).toContain("copy the error message the tool returned into that query's `error`, verbatim");
+    expect(salida.agentes['buscador-fuente']!.prompt).toContain('"error": "<the tool\'s error message, verbatim>" | null');
     expect(salida.adjudicacion).toContain('diario-2026-11-10-<tipo>');
     // The retry session: the same prompt, on the subset of tasks the CLI appends.
     expect(salida['busqueda-reintento']).toBe(salida.busqueda);
@@ -1255,6 +1266,51 @@ describe('faltasBusqueda', () => {
   it('needs no answer for an equal search with every query blocked', () => {
     const todasBloqueadas = iguales.map((t) => (t.tipo === 'bulos' ? { ...t, consultas: t.consultas.map((c) => ({ ...c, bloqueada })) } : t));
     expect(faltasBusqueda({ ...base, iguales: todasBloqueadas, porIgual: (t) => (t.tipo === 'bulos' ? undefined : respuestaIgual(t)) })).toEqual([]);
+  });
+
+  // The 13 Nov 2026 run: the search tool refused atresplayer.com and rtve.es for the four parties, and the day failed.
+  const RECHAZO = "API Error 400: The following domains are not accessible to our user agent: ['b.es']";
+  const rechazada = (c: Hecha): Hecha => ({ ...c, estado: 'error', resultados: 0, nota: 'Error de la búsqueda.', error: RECHAZO } as Hecha);
+
+  it('takes a source refused by the search tool for the four parties as a block: no gap, no retry', () => {
+    const porFuente = (emisor: string): Respuesta => (emisor === 'b' ? respuestaFuente(fuenteB, rechazada) : respuestaFuente(fuenteA));
+    const revision = revisarBusqueda({ ...base, porFuente, busquedasReales: 32 });
+    expect(revision.faltas).toEqual([]);
+    expect(revision.reintentables).toEqual({ fuentes: [], iguales: [] });
+    expect(revision.definitivas).toEqual([]);
+    expect(revision.buscador).toEqual([{ salida: 'busqueda/b.json', emisor: 'b', host: 'b.es', evidencia: RECHAZO, previa: false }]);
+    expect(textoBuscador(revision.buscador)).toBe(`- busqueda/b.json: el buscador de Claude no puede acceder a b.es en las cuatro consultas; no se reintenta ni se sortea: ${RECHAZO}\n`);
+  });
+
+  it('keeps the failure rules when the model paraphrased the error, or only some parties were refused', () => {
+    const parafrasis = (c: Hecha): Hecha => ({ ...rechazada(c), nota: 'API Error 400: el dominio b.es no es accesible para el user agent de la búsqueda.', error: 'el dominio b.es no es accesible' } as Hecha);
+    for (const cambiar of [parafrasis, (c: Hecha) => (c.partido === 'vox' ? { ...c, estado: 'ok' } : rechazada(c)), (c: Hecha) => (c.partido === 'pp' ? parafrasis(c) : rechazada(c))]) {
+      const revision = revisarBusqueda({ ...base, porFuente: (emisor) => (emisor === 'b' ? respuestaFuente(fuenteB, cambiar) : respuestaFuente(fuenteA)) });
+      expect(revision.buscador).toEqual([]);
+      expect(revision.faltas.length).toBeGreaterThan(0);
+      expect(revision.faltas.every((f) => f.startsWith('busqueda/b.json: '))).toBe(true);
+      expect(revision.reintentables.fuentes.map((t) => t.emisor)).toEqual(['b']);
+    }
+  });
+
+  it('needs no answer for a source task blocked up front, and marks the same block for the four parties', () => {
+    const vigentes = { 'b.es': { fecha: '2026-11-08', estado_http: 400, motivo: `el buscador de Claude no puede acceder a b.es: ${RECHAZO}` } };
+    const marcadas = marcarBloqueadasBuscador(fuentes, iguales, vigentes);
+    expect(marcadas.fuentes[0]).toBe(fuenteA);
+    expect(marcadas.fuentes[1]!.bloqueada).toEqual({ host: 'b.es', ...vigentes['b.es'] });
+    // Equal searches: only the WebSearch query restricted to b.es, alike in the four tasks of each kind; an earlier block stays.
+    for (const tarea of marcadas.iguales) {
+      expect(tarea.consultas[0]!.bloqueada).toBeUndefined();
+      expect(tarea.consultas[1]!.bloqueada).toEqual(tarea.tipo === 'bulos' ? bloqueada : { host: 'b.es', ...vigentes['b.es'] });
+    }
+    const webFetch = marcarBloqueadasBuscador([], [{ ...iguales[0]!, consultas: [{ texto: 'b.es/x', motor: 'WebFetch', dominios: [] }] }], vigentes);
+    expect(webFetch.iguales[0]!.consultas[0]!.bloqueada).toBeUndefined();
+    const revision = revisarBusqueda({ ...base, fuentes: marcadas.fuentes, iguales: marcadas.iguales, porFuente: (emisor) => (emisor === 'b' ? undefined : respuestaFuente(fuenteA)), porIgual: respuestaIgual });
+    expect(revision.faltas).toEqual([]);
+    expect(revision.buscador).toEqual([{ salida: 'busqueda/b.json', emisor: 'b', host: 'b.es', evidencia: vigentes['b.es'].motivo, fecha: '2026-11-08', previa: true }]);
+    expect(textoBuscador(revision.buscador)).toContain('- busqueda/b.json: no se busca hoy, para ninguno de los cuatro partidos (b.es, bloqueo del buscador registrado el 2026-11-08)');
+    // It plans no web search either.
+    expect(busquedasWebPrevistas(marcadas.fuentes, [])).toBe(busquedasWebPrevistas([fuenteA], []));
   });
 });
 

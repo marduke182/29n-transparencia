@@ -1,7 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { SIN_AGENTES_CLAUDE_FIJOS, cambiosFuentesNoAdmitidos, emisorDeHost, hostsSinClaude, registrarBloqueos, reglasWebFetch, revisarBloqueos } from './bloqueos.ts';
-import type { Emisor } from './descubrir.ts';
-import type { VetoGuia } from './traer.ts';
+import {
+  SIN_AGENTES_CLAUDE_FIJOS,
+  VIGENCIA_BUSCADOR_DIAS,
+  bloqueoBuscador,
+  bloqueosBuscador,
+  cambiosFuentesNoAdmitidos,
+  emisorDeHost,
+  hostsSinClaude,
+  rechazoBuscador,
+  registrarBloqueos,
+  registroBuscador,
+  reglasWebFetch,
+  revisarBloqueos,
+} from './bloqueos.ts';
+import { consultasFuente, type Emisor } from './descubrir.ts';
+import { bloqueosDelDia, type VetoGuia } from './traer.ts';
 
 const FECHA = '2026-11-13';
 const emisores: Emisor[] = [
@@ -174,5 +187,74 @@ describe('cambiosFuentesNoAdmitidos (allowlist of fuentes.json)', () => {
       Object.assign(malo.emisores[1]!.bloqueo as object, cambio);
       expect(cambiosFuentesNoAdmitidos(registro, malo), JSON.stringify(cambio)).toEqual(['fuentes.medio: bloqueo no tiene la forma esperada']);
     }
+  });
+});
+
+describe('search-tool refusals (tipo buscador)', () => {
+  // As Claude Code returned it on 2026-11-13, copied verbatim by the agent (busqueda/atresplayer.json).
+  const RECHAZO = "API Error 400: The following domains are not accessible to our user agent: ['atresplayer.com']";
+  // The same day, another agent paraphrased it in Spanish (busqueda/la-razon.atrasos.json): not evidence.
+  const PARAFRASIS = 'API Error 400: el dominio larazon.es no es accesible para el user agent de la búsqueda. No se devolvieron resultados.';
+
+  it('recognises only the tool\'s own error text, with its list of quoted domains', () => {
+    expect(rechazoBuscador(RECHAZO)).toEqual({ hosts: ['atresplayer.com'], evidencia: RECHAZO });
+    expect(rechazoBuscador(`${RECHAZO}. Reintentada una vez con la misma consulta y mismo error.`)).toEqual({ hosts: ['atresplayer.com'], evidencia: RECHAZO });
+    expect(rechazoBuscador('The following domains are not accessible to our user agent: [\'www.RTVE.es\', "b.es"]')?.hosts).toEqual(['b.es', 'rtve.es']);
+    expect(rechazoBuscador(PARAFRASIS)).toBeUndefined();
+    for (const raro of [undefined, null, 400, '', 'The following domains are not accessible to our user agent: []', 'The following domains are not accessible to our user agent: [atresplayer.com]', 'The following domains are not accessible to our user agent: [\'<b>\']']) {
+      expect(rechazoBuscador(raro), String(raro)).toBeUndefined();
+    }
+  });
+
+  const consultas = ['frente-amplio', 'pp', 'psoe', 'vox'].map((partido) => ({ partido, terminos: [partido.toUpperCase()], excluir: [] }));
+  const tarea = { hosts: ['atresplayer.com'], busquedas: consultasFuente(['atresplayer.com'], consultas) };
+  const respuesta = (cambiar: (c: Record<string, unknown>) => Record<string, unknown> = (c) => c) => ({
+    emisor: 'atresplayer',
+    candidatos: [],
+    consultas: tarea.busquedas.map((b) => cambiar({ partido: b.partido, texto: b.texto, estado: 'error', resultados: 0, subconsultas: [], nota: 'Falló.', error: RECHAZO })),
+  });
+
+  it('is a block only when the four parties\' queries were refused for the same host of the task', () => {
+    expect(bloqueoBuscador(tarea, respuesta())).toEqual({ host: 'atresplayer.com', evidencia: RECHAZO });
+    // The raw error in the nota, as on 2026-11-13, counts too.
+    expect(bloqueoBuscador(tarea, respuesta((c) => ({ ...c, error: null, nota: `${RECHAZO}.` })))).toEqual({ host: 'atresplayer.com', evidencia: RECHAZO });
+    // A paraphrase for one party: not a block for any.
+    expect(bloqueoBuscador(tarea, respuesta((c) => (c.partido === 'vox' ? { ...c, error: PARAFRASIS, nota: PARAFRASIS } : c)))).toBeUndefined();
+    // One party searched, the other three refused: the ordinary failure rules apply.
+    expect(bloqueoBuscador(tarea, respuesta((c) => (c.partido === 'pp' ? { ...c, estado: 'ok', error: null } : c)))).toBeUndefined();
+    // A party missing, or not reported as an error.
+    expect(bloqueoBuscador(tarea, { ...respuesta(), consultas: respuesta().consultas.slice(1) })).toBeUndefined();
+    expect(bloqueoBuscador(tarea, respuesta((c) => (c.partido === 'psoe' ? { ...c, estado: 'no_buscado' } : c)))).toBeUndefined();
+    // Another host than the task's, or different hosts per party.
+    const otro = RECHAZO.replace('atresplayer.com', 'otro.es');
+    expect(bloqueoBuscador(tarea, respuesta((c) => ({ ...c, error: otro })))).toBeUndefined();
+    expect(bloqueoBuscador({ ...tarea, hosts: ['atresplayer.com', 'otro.es'] }, respuesta((c) => (c.partido === 'vox' ? { ...c, error: otro } : c)))).toBeUndefined();
+    for (const raro of [undefined, null, 'texto', { consultas: 'x' }]) expect(bloqueoBuscador(tarea, raro)).toBeUndefined();
+  });
+
+  it('records the refusal under its own key, and applies it up front for VIGENCIA_BUSCADOR_DIAS, never to the fetcher', () => {
+    const { clave, bloqueo, veto } = registroBuscador('atresplayer.com', FECHA, RECHAZO);
+    expect(clave).toBe('buscador:atresplayer.com');
+    expect(bloqueo).toEqual({ fecha: FECHA, estado_http: 400, motivo: `el buscador de Claude no puede acceder a atresplayer.com: ${RECHAZO}`, url: 'https://atresplayer.com/', tipo: 'buscador' });
+    expect(veto).toEqual({ tipo: 'buscador', host: 'atresplayer.com', consultado: FECHA, url: 'https://atresplayer.com/', evidencia: RECHAZO, estado_http: 400 });
+    const bloqueados = { [clave]: bloqueo, 'atresplayer.com': { fecha: FECHA, estado_http: 403, motivo: 'HTTP 403', url: 'https://atresplayer.com/' } };
+    expect(VIGENCIA_BUSCADOR_DIAS).toBe(7);
+    expect(Object.keys(bloqueosBuscador(bloqueados, FECHA))).toEqual(['atresplayer.com']);
+    expect(Object.keys(bloqueosBuscador(bloqueados, '2026-11-19'))).toEqual(['atresplayer.com']);
+    expect(bloqueosBuscador(bloqueados, '2026-11-20')).toEqual({});
+    expect(bloqueosBuscador(bloqueados, '2026-11-12')).toEqual({});
+    // Only the key buscador:<host> with tipo buscador counts; the fetcher never sees it.
+    expect(bloqueosBuscador({ 'atresplayer.com': bloqueo }, FECHA)).toEqual({});
+    expect(Object.keys(bloqueosDelDia(bloqueados, FECHA))).toEqual(['atresplayer.com']);
+  });
+
+  it('lists it for review, never written to fuentes.json, like an anti-bot block', () => {
+    const { veto } = registroBuscador('busca.es', FECHA, RECHAZO.replace('atresplayer.com', 'busca.es'));
+    const { registro: nuevo, informe, cambiado } = registrarBloqueos(registro, [{ ...veto, primera: true }], FECHA);
+    expect(cambiado).toBe(false);
+    expect(nuevo.emisores).toEqual(emisores);
+    expect(informe.sin_registrar).toEqual([{ host: 'busca.es', tipo: 'buscador', evidencia: veto.evidencia, motivo: expect.stringMatching(/^para revisar: el buscador de Claude/), primera: true, id: 'busca' }]);
+    // Not a WebFetch denial: the search tool, not the guide's fetches.
+    expect(hostsSinClaude(emisores, [veto])).toEqual(['abc.es', 'elmundo.es', 'elpais.com']);
   });
 });

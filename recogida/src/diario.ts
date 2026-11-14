@@ -14,7 +14,9 @@
  *     herramientas.txt (--tools) and carpetas.txt (--add-dir) of pass P
  *     (--lote NN with --pasada clasificacion; --partido ID with --pasada adjudicacion)
  *   node src/diario.ts sondear             --fecha D   probes each equal-search domain; marks blocked queries in equidad-tareas.json
- *   node src/diario.ts busqueda-completa   --fecha D   exit 1 and busqueda-faltan.txt unless every source term and equal search ran
+ *                                                     (and source tasks in descubrir.json whose host refuses Claude's web search)
+ *   node src/diario.ts busqueda-completa   --fecha D   exit 1 and busqueda-faltan.txt unless every source term and equal search ran;
+ *                                                     a source refused by the search tool for the four parties is a block (busqueda-bloqueadas.txt)
  *   node src/diario.ts hechos-completo     --fecha D   exit 1 unless hechos.json is a JSON object with a list hechos
  *   node src/diario.ts adjudicacion-completa --fecha D [--partido ID]  exit 1, listing why, unless all four adjudications (or that party's) are complete
  *
@@ -53,7 +55,18 @@ import { motivoContexto, motivoPregunta, type Pregunta } from './preguntas.ts';
 import { PARTY_SHORT } from './resumen.ts';
 import { esVideo } from './transcripciones.ts';
 import { Traedor, bloqueosDelDia, escribirBloqueados, guardarVetos, hostDe, hostEn, hostsVetadosRobots, leerBloqueados, leerVetos, type ResultadoEnlace, type VetoGuia } from './traer.ts';
-import { SIN_AGENTES_CLAUDE_FIJOS, canonico, cambiosFuentesNoAdmitidos, hostsSinClaude, registrarBloqueos, reglasWebFetch, revisarBloqueos } from './bloqueos.ts';
+import {
+  SIN_AGENTES_CLAUDE_FIJOS,
+  bloqueoBuscador,
+  bloqueosBuscador,
+  canonico,
+  cambiosFuentesNoAdmitidos,
+  hostsSinClaude,
+  registrarBloqueos,
+  registroBuscador,
+  reglasWebFetch,
+  revisarBloqueos,
+} from './bloqueos.ts';
 import { ORIGEN_ENLACES, type AvisoEnlace } from './buzon.ts';
 
 type Objeto = Record<string, unknown>;
@@ -274,6 +287,43 @@ export async function sondear(tareas: TareaEquidad[], traedor: Traedor): Promise
   return { tareas: marcarBloqueadas(tareas, { ...traedor.bloqueados, ...vetados }), sondeo };
 }
 
+/**
+ * Applies, up front, the search-tool refusals in force (bloqueos.ts
+ * bloqueosBuscador, host → its bloqueados.json entry): a source task with a
+ * refused host is marked `bloqueada` as a whole (its four queries alike, it
+ * goes to no agent); a WebSearch query of an equal search restricted to a
+ * refused domain is marked `bloqueada`, the same in all four tasks. WebFetch
+ * queries and blocks already marked are left as they are.
+ */
+export function marcarBloqueadasBuscador(
+  fuentes: TareaBusqueda[],
+  iguales: TareaEquidad[],
+  bloqueos: Record<string, { fecha: string; estado_http: number | null; motivo: string }>,
+): { fuentes: TareaBusqueda[]; iguales: TareaEquidad[] } {
+  const refusados = Object.keys(bloqueos).sort(comparar);
+  const bloqueadaDe = (hosts: readonly string[]): Bloqueada | undefined => {
+    for (const host of hosts.map((h) => h.toLowerCase().replace(/^www\./, ''))) {
+      const clave = refusados.find((b) => hostEn(host, [b]));
+      if (clave) return { host, estado_http: bloqueos[clave]!.estado_http, fecha: bloqueos[clave]!.fecha, motivo: bloqueos[clave]!.motivo };
+    }
+    return undefined;
+  };
+  return {
+    fuentes: fuentes.map((tarea) => {
+      const bloqueada = tarea.bloqueada ?? bloqueadaDe(tarea.hosts);
+      return bloqueada ? { ...tarea, bloqueada } : tarea;
+    }),
+    iguales: iguales.map((tarea) => ({
+      ...tarea,
+      consultas: tarea.consultas.map((consulta) => {
+        if (consulta.bloqueada || consulta.motor !== 'WebSearch') return consulta;
+        const bloqueada = bloqueadaDe(hostsDeConsulta(consulta));
+        return bloqueada ? { ...consulta, bloqueada } : consulta;
+      }),
+    })),
+  };
+}
+
 const colapsar = (texto: unknown) => (typeof texto === 'string' ? texto.replace(/\s+/g, ' ').trim() : undefined);
 
 export type EstadoSalida = 'completa' | 'incompleta' | 'sin-salida' | 'no-ejecutada';
@@ -328,6 +378,13 @@ export interface RevisionBusqueda {
   reintentables: { fuentes: TareaBusqueda[]; iguales: TareaEquidad[] };
   /** Gaps another session cannot fix: a task without its four queries, a kind without its four parties, more searches declared than counted. */
   definitivas: string[];
+  /**
+   * Source tasks whose host refuses Claude's web search for the four parties
+   * alike: a respected block, not a gap (no retry, nothing from it counts).
+   * previa: marked up front from an earlier record (not sent to any agent);
+   * otherwise found in today's answer (bloqueos.ts bloqueoBuscador).
+   */
+  buscador: { salida: string; emisor: string; host: string; evidencia: string; previa: boolean; fecha?: string }[];
 }
 
 const buscadaEn = (lista: unknown[], texto: string) => lista.find((e) => esObjeto(e) && colapsar(e.texto) === colapsar(texto)) as Record<string, unknown> | undefined;
@@ -406,7 +463,7 @@ export function revisarBusqueda(entrada: {
   /** The retry session, if it ran: the tasks it redid (answer paths of source tasks, or emisores; salidas of equal searches) and the WebSearch calls it counted. Their answers are checked against its count; the rest against pass 1's. */
   reintento?: { fuentes: readonly string[]; iguales: readonly string[]; busquedasReales?: number };
 }): RevisionBusqueda {
-  const revision: RevisionBusqueda = { faltas: [], reintentables: { fuentes: [], iguales: [] }, definitivas: [] };
+  const revision: RevisionBusqueda = { faltas: [], reintentables: { fuentes: [], iguales: [] }, definitivas: [], buscador: [] };
   const definitiva = (falta: string) => {
     revision.faltas.push(falta);
     revision.definitivas.push(falta);
@@ -427,9 +484,20 @@ export function revisarBusqueda(entrada: {
       definitiva(`descubrir.json: la tarea de ${tarea.emisor} no tiene exactamente una búsqueda por partido (${PARTY_IDS.map((p, i) => `${p} ${porPartido[i]}`).join(', ')})`);
       continue;
     }
-    const { faltas, declaradas: hechas } = revisarFuente(tarea, entrada.porFuente(tarea.emisor, tarea));
+    if (tarea.bloqueada) {
+      revision.buscador.push({ salida: salidaTarea(tarea), emisor: tarea.emisor, host: tarea.bloqueada.host, evidencia: tarea.bloqueada.motivo, fecha: tarea.bloqueada.fecha, previa: true });
+      continue;
+    }
+    const respuesta = entrada.porFuente(tarea.emisor, tarea);
+    const { faltas, declaradas: hechas } = revisarFuente(tarea, respuesta);
     const redone = entrada.reintento?.fuentes;
     declaradas[sesion(Boolean(redone && (redone.includes(salidaTarea(tarea)) || (!tarea.salida && redone.includes(tarea.emisor)))))] += hechas;
+    // The four queries refused by the search tool for the same host, its own error copied verbatim: a block, not a gap.
+    const rechazo = faltas.length && respuesta && 'contenido' in respuesta ? bloqueoBuscador(tarea, respuesta.contenido) : undefined;
+    if (rechazo) {
+      revision.buscador.push({ salida: salidaTarea(tarea), emisor: tarea.emisor, host: rechazo.host, evidencia: rechazo.evidencia, previa: false });
+      continue;
+    }
     if (faltas.length) {
       revision.faltas.push(...faltas);
       revision.reintentables.fuentes.push(tarea);
@@ -464,6 +532,16 @@ export function revisarBusqueda(entrada: {
   }
   return revision;
 }
+
+/** busqueda-bloqueadas.txt: one line per source task blocked by the search tool, for the run's report. */
+export const textoBuscador = (buscador: RevisionBusqueda['buscador']): string =>
+  buscador
+    .map((b) =>
+      b.previa
+        ? `- ${b.salida}: no se busca hoy, para ninguno de los cuatro partidos (${b.host}, bloqueo del buscador registrado el ${b.fecha ?? '?'}): ${b.evidencia}\n`
+        : `- ${b.salida}: el buscador de Claude no puede acceder a ${b.host} en las cuatro consultas; no se reintenta ni se sortea: ${b.evidencia}\n`,
+    )
+    .join('');
 
 /** The answer paths a retry session redoes: each source task's own file (busqueda/<emisor>.json or its atrasos file), then each equal search's. */
 export const rutasReintento = (reintento: RevisionBusqueda['reintentables']): string[] => [...reintento.fuentes.map(salidaTarea), ...reintento.iguales.map((t) => t.salida)];
@@ -1262,6 +1340,8 @@ export function informe(entrada: {
   /** busqueda-reintentadas.txt and busqueda-aceptadas.txt: the gaps redone in the retry session, and the answers accepted with whitespace around them. */
   reintentadas?: string;
   aceptadas?: string;
+  /** busqueda-bloqueadas.txt: the source tasks whose host refuses Claude's web search (four parties alike), not searched nor retried. */
+  bloqueadasBuscador?: string;
   /** tareas-clasificar.json, to say which parties the alias rule found in each link. */
   clasificar?: Pick<TareaClasificar, 'url_canonica' | 'partido'>[];
   /** descubrir.busqueda.json `para_revisar`: equal-search results on hosts fuentes.json does not list, never fetched or published. */
@@ -1316,6 +1396,9 @@ export function informe(entrada: {
   lineas.push(...apartado('Problemas de citas nuevos', citas, '_Ninguno._'));
   const lineasDe = (texto?: string) => (texto ?? '').split('\n').filter(Boolean);
   lineas.push(...apartado('Reintentado en una sesión más (busqueda-reintento), la misma regla para todos los partidos', lineasDe(entrada.reintentadas), '_Nada._'));
+  lineas.push(
+    ...apartado('Fuentes cuyo dominio rechaza al buscador de Claude (bloqueo respetado: ni se reintenta ni se sortea, igual para los cuatro partidos)', lineasDe(entrada.bloqueadasBuscador), '_Ninguna._'),
+  );
   lineas.push(...apartado('Respuestas aceptadas con espacios alrededor del JSON', lineasDe(entrada.aceptadas), '_Ninguna._'));
   lineas.push(...apartadoEnlaces(entrada));
   lineas.push(
@@ -1455,7 +1538,7 @@ export const BUSQUEDAS_WEB_POR_DEFECTO = 200;
 
 /** WebSearch calls the search pass may make at most, without retries: each source query plus its two halves if it has them (all may saturate), and each unblocked WebSearch query of each equal search. */
 export function busquedasWebPrevistas(fuentes: TareaBusqueda[], iguales: TareaEquidad[]): number {
-  const porFuentes = fuentes.reduce((total, tarea) => total + (tarea.busquedas ?? []).reduce((n, b) => n + 1 + (b.mitades ? 2 : 0), 0), 0);
+  const porFuentes = fuentes.filter((tarea) => !tarea.bloqueada).reduce((total, tarea) => total + (tarea.busquedas ?? []).reduce((n, b) => n + 1 + (b.mitades ? 2 : 0), 0), 0);
   const porIguales = iguales.reduce((total, tarea) => total + tarea.consultas.filter((c) => c.motor === 'WebSearch' && !c.bloqueada).length, 0);
   return porFuentes + porIguales;
 }
@@ -1775,7 +1858,8 @@ function tareasDeBusqueda(ejecucion: string, pasada: Pasada): { fuentes: TareaBu
   if (!esPasadaBusqueda(pasada)) return { fuentes: [], iguales: [] };
   const [archivoFuentes, archivoIguales] = pasada === 'busqueda-reintento' ? ['reintento-fuentes.json', 'reintento-equidad.json'] : ['descubrir.json', 'equidad-tareas.json'];
   return {
-    fuentes: ((leerJsonSiExiste(join(ejecucion, archivoFuentes)) ?? {}) as { tareas_busqueda?: TareaBusqueda[] }).tareas_busqueda ?? [],
+    // A source task blocked up front (the search tool refuses its host) goes to no agent: no prompt, no answer file admitted.
+    fuentes: (((leerJsonSiExiste(join(ejecucion, archivoFuentes)) ?? {}) as { tareas_busqueda?: TareaBusqueda[] }).tareas_busqueda ?? []).filter((tarea) => !tarea.bloqueada),
     iguales: (leerJsonSiExiste(join(ejecucion, archivoIguales)) ?? []) as TareaEquidad[],
   };
 }
@@ -1937,9 +2021,14 @@ async function main(args: string[]): Promise<number> {
       const acceso = accesoDesdeRegistro(emisores);
       const noTraer = [...new Set([...acceso.noTraer, ...hostsVetadosRobots(await leerVetos(join(ejecucion, 'bloqueos-guia.json')))])].sort();
       const traedor = new Traedor({ fecha, bloqueados: bloqueosDelDia(todos, fecha), ...acceso, noTraer });
-      const { tareas, sondeo } = await sondear((leerJson(join(ejecucion, 'equidad-tareas.json')) ?? []) as TareaEquidad[], traedor);
+      const { tareas: sondeadas, sondeo } = await sondear((leerJson(join(ejecucion, 'equidad-tareas.json')) ?? []) as TareaEquidad[], traedor);
       await escribirBloqueados(ruta, { ...todos, ...traedor.bloqueados });
       await guardarVetos(join(ejecucion, 'bloqueos-guia.json'), traedor.vetos, todos);
+      // Hosts that refused Claude's web search within VIGENCIA_BUSCADOR_DIAS: their source tasks and equal queries are blocked up front, for the four parties alike.
+      const d = descubierto();
+      const { fuentes, iguales: tareas } = marcarBloqueadasBuscador(d?.tareas_busqueda ?? [], sondeadas, bloqueosBuscador(todos, fecha));
+      if (d && fuentes.some((tarea, i) => tarea !== d.tareas_busqueda[i])) escribirJson(join(ejecucion, 'descubrir.json'), { ...d, tareas_busqueda: fuentes });
+      for (const tarea of fuentes) if (tarea.bloqueada) process.stdout.write(`bloqueada\t\t${salidaTarea(tarea)}: ${tarea.bloqueada.motivo}\n`);
       escribirJson(join(ejecucion, 'equidad-tareas.json'), tareas);
       escribirJson(join(ejecucion, 'sondeo.json'), sondeo);
       for (const s of sondeo) process.stdout.write(`${s.estado}\t${s.estado_http ?? ''}\t${s.url}\n`);
@@ -1953,7 +2042,14 @@ async function main(args: string[]): Promise<number> {
     case 'candidatos-busqueda': {
       const d = descubierto();
       if (!d) throw new Error('Falta descubrir.json');
-      const porFuente = jsonDeCarpeta(join(ejecucion, 'busqueda')).map(({ archivo, contenido }) => ({ archivo, salida: (esObjeto(contenido) ? contenido : {}) as SalidaFuente }));
+      // Nothing from a source task the search tool refused (up front or today, the four parties alike) counts for any party.
+      const tareaDe = new Map(d.tareas_busqueda.map((tarea) => [salidaTarea(tarea), tarea]));
+      const porFuente = jsonDeCarpeta(join(ejecucion, 'busqueda'))
+        .filter(({ archivo, contenido }) => {
+          const tarea = tareaDe.get(`busqueda/${archivo}`);
+          return !tarea || (!tarea.bloqueada && !bloqueoBuscador(tarea, contenido));
+        })
+        .map(({ archivo, contenido }) => ({ archivo, salida: (esObjeto(contenido) ? contenido : {}) as SalidaFuente }));
       const { emisores } = leerJson(join(datos, 'fuentes.json')) as { emisores: Emisor[] };
       escribirJson(join(ejecucion, 'descubrir.busqueda.json'), candidatosDeBusqueda({ fecha, descubierto: d, porFuente, porEquidad: leerEquidad(ejecucion, fecha).salidas, emisores }));
       return 0;
@@ -2330,6 +2426,20 @@ async function main(args: string[]): Promise<number> {
           : {}),
       });
       const ruta = join(ejecucion, 'busqueda-faltan.txt');
+      // Sources whose host refuses Claude's web search for the four parties alike: a respected block, not a gap.
+      // Today's go to bloqueados.json (applied up front on the next days) and bloqueos-guia.json (the summary, for review).
+      const nuevos = revision.buscador.filter((b) => !b.previa);
+      if (nuevos.length) {
+        const rutaBloqueados = join(cache, 'bloqueados.json');
+        const todos = await leerBloqueados(rutaBloqueados);
+        const registros = nuevos.map((b) => registroBuscador(b.host, fecha, b.evidencia));
+        await escribirBloqueados(rutaBloqueados, { ...todos, ...Object.fromEntries(registros.map((r) => [r.clave, r.bloqueo])) });
+        await guardarVetos(join(ejecucion, 'bloqueos-guia.json'), Object.fromEntries(registros.map((r) => [r.clave, r.veto])), todos);
+      }
+      const rutaBuscador = join(ejecucion, 'busqueda-bloqueadas.txt');
+      if (revision.buscador.length) writeFileSync(rutaBuscador, textoBuscador(revision.buscador));
+      else if (existsSync(rutaBuscador)) rmSync(rutaBuscador);
+      for (const b of revision.buscador) process.stdout.write(`bloqueada por el buscador: ${b.salida} (${b.host})\n`);
       const { faltas } = revision;
       const reintento = revision.reintentables;
       if (preparar && faltas.length && !revision.definitivas.length) {
@@ -2419,6 +2529,7 @@ async function main(args: string[]): Promise<number> {
           ajustar: leerJsonSiExiste(join(ejecucion, 'ajustar.json')) as never,
           citasNuevas: leerTexto('citas-nuevas.txt'),
           reintentadas: leerTexto('busqueda-reintentadas.txt'),
+          bloqueadasBuscador: leerTexto('busqueda-bloqueadas.txt'),
           aceptadas: leerTexto('busqueda-aceptadas.txt'),
           sinClasificar: clasificadas(ejecucion).faltan,
           enlaces: leerJsonSiExiste(join(ejecucion, 'enlaces.json')) as never,

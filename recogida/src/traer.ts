@@ -232,6 +232,8 @@ export interface Bloqueo {
   estado_http: number | null;
   motivo: string;
   url: string;
+  /** buscador: Claude's web search refused the host (key `buscador:<host>`, bloqueos.ts); never given to a Traedor. */
+  tipo?: 'buscador';
 }
 
 export type Respuesta =
@@ -389,15 +391,15 @@ export function limpiarEvidencia(texto: string, maximo = MAX_EVIDENCIA): string 
   return limpio.length > maximo ? `${limpio.slice(0, maximo - 1).trimEnd()}…` : limpio;
 }
 
-/** A block the guide lists on /fuentes/: robots.txt against Claude's agents, or an anti-bot answer. */
+/** A block the guide lists on /fuentes/: robots.txt against Claude's agents, an anti-bot answer, or Claude's web search refused by the host (buscador). */
 export interface VetoGuia {
-  tipo: 'robots' | 'antibots';
+  tipo: 'robots' | 'antibots' | 'buscador';
   host: string;
   /** Run date. */
   consultado: string;
   /** The URL whose request found it. */
   url: string;
-  /** The rule line, or the status code and the anti-bot marker. */
+  /** The rule line, the status code and the anti-bot marker, or the search tool's error copied verbatim (buscador). */
   evidencia: string;
   /** robots: the robots.txt read, the agents it names and the paths it still allows. */
   robots?: string;
@@ -405,7 +407,7 @@ export interface VetoGuia {
   permitido?: string[];
   /** antibots: the HTTP status. */
   estado_http?: number;
-  /** antibots: no earlier record of a block of this host in bloqueados.json. */
+  /** antibots, buscador: no earlier record of a block of this host (of this kind) in bloqueados.json. */
   primera?: boolean;
 }
 
@@ -761,7 +763,7 @@ export async function guardarVetos(ruta: string, vetos: Record<string, VetoGuia>
   }
   for (const [host, veto] of nuevos) {
     if (todos[host]) continue;
-    todos[host] = veto.tipo === 'antibots' ? { ...veto, primera: !anteriores[host] } : veto;
+    todos[host] = veto.tipo === 'antibots' || veto.tipo === 'buscador' ? { ...veto, primera: !anteriores[host] } : veto;
   }
   const ordenado = Object.fromEntries(Object.keys(todos).sort().map((host) => [host, todos[host]]));
   await mkdir(dirname(ruta), { recursive: true });
@@ -784,9 +786,13 @@ export const hostsVetadosRobots = (vetos: Record<string, VetoGuia>) =>
     .map((v) => v.host)
     .sort();
 
-/** Blocks recorded on the run date only: an older block is retried once on a new day, with the same User-Agent. */
+/**
+ * Blocks recorded on the run date only: an older block is retried once on a
+ * new day, with the same User-Agent. A search-tool refusal (tipo buscador) is
+ * not the fetcher's: it applies to WebSearch only (bloqueos.ts bloqueosBuscador).
+ */
 export const bloqueosDelDia = (bloqueados: Record<string, Bloqueo>, fecha: string) =>
-  Object.fromEntries(Object.entries(bloqueados).filter(([, bloqueo]) => bloqueo.fecha === fecha));
+  Object.fromEntries(Object.entries(bloqueados).filter(([, bloqueo]) => bloqueo.fecha === fecha && bloqueo.tipo !== 'buscador'));
 
 /**
  * Stores a feed item's own text (content:encoded or description) for a host

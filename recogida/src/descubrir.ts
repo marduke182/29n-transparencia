@@ -104,6 +104,8 @@ export interface TareaBusqueda {
   nota?: string;
   /** Answer path in the run folder, when not busqueda/<emisor>.json: an atrasos task writes busqueda/<emisor>.atrasos.json. */
   salida?: string;
+  /** Set by the script (sondear) when Claude's web search refuses one of its hosts (bloqueos.ts bloqueosBuscador): the task goes to no agent, its four queries blocked alike. */
+  bloqueada?: { host: string; estado_http: number | null; fecha: string; motivo: string };
 }
 
 /** Answer path of a source search task, relative to the run folder. */

@@ -392,7 +392,8 @@ function bloqueAtrasos(atrasos: NonNullable<EntradaResumen['atrasos']>): string[
 /**
  * Las fuentes que bloquean: lo escrito hoy en fuentes.json (emisores nuevos,
  * para revisar su nombre y tipo, y bloqueos nuevos o cambiados), los bloqueos
- * antibots para revisar, con su evidencia y si es la primera vez, lo demás que
+ * antibots y los dominios que rechazan al buscador de Claude, para revisar,
+ * con su evidencia y si es la primera vez, lo demás que
  * no se escribe y los bloqueos registrados cuyo robots.txt ya no excluye a los
  * agentes de Claude, que nunca se quitan solos.
  */
@@ -410,7 +411,11 @@ export function bloqueFuentesQueBloquean(b: InformeBloqueos): string[] {
   const linea = (s: InformeBloqueos['sin_registrar'][number]) =>
     `- ${s.id ? `${m(s.id)} (${m(s.host)})` : m(s.host)}: ${m(s.evidencia)}${s.primera === undefined ? '' : s.primera ? '; primera vez' : '; ya se había visto antes'}`;
   lista('Bloqueos antibots, para revisar (no se escriben solos en fuentes.json)', b.sin_registrar.filter((s) => s.tipo === 'antibots').map(linea));
-  lista('robots.txt encontrado hoy, no escrito en fuentes.json', b.sin_registrar.filter((s) => s.tipo !== 'antibots').map((s) => `${linea(s)} (${s.motivo})`));
+  lista(
+    'Dominios que rechazan al buscador de Claude, para revisar (sus búsquedas no se hacen ni se sortean, igual para los cuatro partidos; no se escriben solos en fuentes.json)',
+    b.sin_registrar.filter((s) => s.tipo === 'buscador').map(linea),
+  );
+  lista('robots.txt encontrado hoy, no escrito en fuentes.json', b.sin_registrar.filter((s) => s.tipo === 'robots').map((s) => `${linea(s)} (${s.motivo})`));
   lista('Ya no bloquean (revisar a mano: el bloqueo no se quita solo)', b.ya_no_bloquean.map((y) => `- ${m(y.id)}: ${m(y.robots)}`));
   lista('Bloqueos registrados sin comprobar hoy (robots.txt no leído)', b.sin_comprobar.map((y) => `- ${m(y.id)}: ${m(y.robots)}`));
   if (lineas.length === 2) lineas.push('_Ningún bloqueo nuevo ni cambiado._', '');
