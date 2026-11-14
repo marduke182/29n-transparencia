@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { idDocumento, urlCanonica, type PartyId } from './cache.ts';
 import { Traedor, type VetoGuia } from './traer.ts';
 import { registrarBloqueos } from './bloqueos.ts';
+import { sellarAnadido } from './anadido.ts';
 import { consultasFuente, type Alias, type Descubrimiento, type TareaBusqueda } from './descubrir.ts';
 import {
   AGENTES_POR_PASADA,
@@ -649,6 +650,21 @@ describe('ajustar', () => {
     expect(pp.secciones[0]!.items.at(-1)).toEqual({ ref: '12', postura: 'critico' });
     expect(pp.en_espera).toEqual([{ ref: '103', postura: 'critico', seccion: 'criticos-defensores' }]);
     expect('en_espera' in (fichas as Record<string, object>).vox!).toBe(false);
+  });
+
+  it('dates the items promoted today, keeps the published ones as the snapshot has them, then moves corte', () => {
+    const conFecha = (f: ReturnType<typeof ficha>) => ({ ...f, secciones: f.secciones.map((s) => ({ ...s, items: s.items.map((i) => ({ ...i, añadido: '2026-11-09' })) })) });
+    const antesFichas = Object.fromEntries(PARTIDOS.map((p) => [p, conFecha(ficha(['critico'], [['12', 'critico']]))])) as never;
+    const fichas = Object.fromEntries(PARTIDOS.map((p) => [p, conFecha(ficha(['critico'], [['12', 'critico']]))])) as never;
+    const antes = Object.fromEntries(PARTIDOS.map((p) => [p, JSON.stringify((antesFichas as Record<string, object>)[p])])) as never;
+    promover(fichas);
+    expect(sellarAnadido(fichas, antesFichas, FECHA)).toEqual(PARTIDOS.map((partido) => ({ partido, ref: '12' })));
+    for (const p of PARTIDOS) {
+      const f = (fichas as Record<string, ReturnType<typeof ficha>>)[p]!;
+      expect(f.secciones[0]!.items).toEqual([{ ref: 'N1', añadido: '2026-11-09', postura: 'critico' }, { ref: '12', añadido: FECHA, postura: 'critico' }]);
+      expect('en_espera' in f).toBe(false);
+    }
+    expect(igualarCorte(fichas, antes, FECHA)).toBe(true);
   });
 
   it('moves corte in all four only when a party file changed', () => {

@@ -288,6 +288,12 @@
           "type": "string",
           "description": "Identificador estable, único en la ficha."
         },
+        "añadido": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Fecha de la recogida que publicó el elemento. La pone la etapa ajustar de la recogida diaria y no cambia después; los elementos en espera no la llevan."
+        },
         "texto": {
           "type": "string",
           "minLength": 1

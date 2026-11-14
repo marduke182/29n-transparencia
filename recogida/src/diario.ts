@@ -29,6 +29,7 @@ import { pathToFileURL } from 'node:url';
 import { PARTY_IDS, idDocumento, raizCache, rutaDeEntorno, urlCanonica, type Meta, type PartyId } from './cache.ts';
 import { accesoDesdeRegistro, leerRegistro, salidaTarea, terminosDe, type Alias, type Candidato, type Descubrimiento, type Emisor, type TareaBusqueda } from './descubrir.ts';
 import { clavesDe, urlsEn, VEDA_ENCUESTAS } from './fusionar.ts';
+import { sellarAnadido } from './anadido.ts';
 import { citableEn, hostsRegistrados } from './citas.ts';
 import { ESQUEMAS, respuestaEstructurada, unirRespuestas, type PasadaJuicio } from './juicio.ts';
 import {
@@ -2215,13 +2216,16 @@ async function main(args: string[]): Promise<number> {
     }
     case 'ajustar': {
       const actuales = fichas();
-      const antes = Object.fromEntries(PARTY_IDS.map((p) => [p, JSON.stringify(leerJson(join(ejecucion, 'antes', 'partidos', `${p}.json`)))])) as Record<PartyId, string>;
+      // The start-of-day party files: as objects for añadido, as text for the corte.
+      const antesFichas = Object.fromEntries(PARTY_IDS.map((p) => [p, leerJson(join(ejecucion, 'antes', 'partidos', `${p}.json`))])) as Record<PartyId, unknown>;
+      const antes = Object.fromEntries(PARTY_IDS.map((p) => [p, JSON.stringify(antesFichas[p])])) as Record<PartyId, string>;
       const sinCambios = Object.fromEntries(PARTY_IDS.map((p) => [p, JSON.stringify(actuales[p])]));
       // The perfiles that exist (the site has all four or none), and their snapshot of the day.
       const perfiles = Object.fromEntries(PARTY_IDS.flatMap((p) => (existsSync(join(datos, 'perfiles', `${p}.json`)) ? [[p, leerJson(join(datos, 'perfiles', `${p}.json`))]] : []))) as Partial<Record<PartyId, Perfil>>;
       const perfilesAntes = Object.fromEntries(PARTY_IDS.map((p) => [p, JSON.stringify(leerJsonSiExiste(join(ejecucion, 'antes', 'perfiles', `${p}.json`)))]));
       const perfilesSinCambios = Object.fromEntries(PARTY_IDS.map((p) => [p, JSON.stringify(perfiles[p])]));
       const { promovidos, n } = promover(actuales);
+      const anadidos = sellarAnadido(actuales, antesFichas, fecha);
       const corte = igualarCorte(actuales, antes, fecha, perfiles, perfilesAntes);
       for (const p of PARTY_IDS) if (JSON.stringify(actuales[p]) !== sinCambios[p]) escribirJson(join(datos, 'partidos', `${p}.json`), actuales[p]);
       for (const p of PARTY_IDS) if (perfiles[p] && JSON.stringify(perfiles[p]) !== perfilesSinCambios[p]) escribirJson(join(datos, 'perfiles', `${p}.json`), perfiles[p]);
@@ -2229,7 +2233,7 @@ async function main(args: string[]): Promise<number> {
       const equidad = leerEquidad(ejecucion, fecha);
       const nuevas = entradasDelDia({ fecha, desde: descubierto()?.desde ?? fecha, registro: reg.busquedas, equidad, fichas: actuales, motivos: motivosDescarte(ejecucion) });
       if (nuevas.length) escribirJson(join(datos, 'busquedas.json'), { ...reg, busquedas: [...reg.busquedas, ...nuevas] });
-      escribirJson(join(ejecucion, 'ajustar.json'), { fecha, n, promovidos, corte, busquedas: nuevas.map((b) => b.id) });
+      escribirJson(join(ejecucion, 'ajustar.json'), { fecha, n, promovidos, anadidos, corte, busquedas: nuevas.map((b) => b.id) });
       return 0;
     }
     case 'claude': {

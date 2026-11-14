@@ -59,7 +59,7 @@ export const SECCIONES = ['candidatura', 'lema-y-frases', 'temas', 'por-escrito'
 const ESTADOS = ['VERIFICADO', 'CORREGIDO', 'PARCIAL'];
 
 /** Key order of a written item; unknown keys follow, alphabetically. */
-const ORDEN_CLAVES = ['ref', 'texto', 'estado', 'matiz', 'contexto', 'afirmacion', 'veredicto', 'bulo', 'antes', 'ahora', 'postura', 'perfil', 'atribucion', 'cita', 'fuentes'];
+const ORDEN_CLAVES = ['ref', 'añadido', 'texto', 'estado', 'matiz', 'contexto', 'afirmacion', 'veredicto', 'bulo', 'antes', 'ahora', 'postura', 'perfil', 'atribucion', 'cita', 'fuentes'];
 
 type Objeto = Record<string, unknown>;
 
