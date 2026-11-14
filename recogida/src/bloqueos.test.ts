@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   SIN_AGENTES_CLAUDE_FIJOS,
   VIGENCIA_BUSCADOR_DIAS,
+  bajoRechazo,
   bloqueoBuscador,
   bloqueosBuscador,
+  bloqueosBuscadorIguales,
   cambiosFuentesNoAdmitidos,
   emisorDeHost,
   hostsSinClaude,
@@ -232,20 +234,69 @@ describe('search-tool refusals (tipo buscador)', () => {
     for (const raro of [undefined, null, 'texto', { consultas: 'x' }]) expect(bloqueoBuscador(tarea, raro)).toBeUndefined();
   });
 
-  it('records the refusal under its own key, and applies it up front for VIGENCIA_BUSCADOR_DIAS, never to the fetcher', () => {
+  it('records the refusal under its own key, without a status code, and applies it only on its own day, never to the fetcher', () => {
     const { clave, bloqueo, veto } = registroBuscador('atresplayer.com', FECHA, RECHAZO);
     expect(clave).toBe('buscador:atresplayer.com');
-    expect(bloqueo).toEqual({ fecha: FECHA, estado_http: 400, motivo: `el buscador de Claude no puede acceder a atresplayer.com: ${RECHAZO}`, url: 'https://atresplayer.com/', tipo: 'buscador' });
-    expect(veto).toEqual({ tipo: 'buscador', host: 'atresplayer.com', consultado: FECHA, url: 'https://atresplayer.com/', evidencia: RECHAZO, estado_http: 400 });
+    expect(bloqueo).toEqual({ fecha: FECHA, estado_http: null, motivo: 'el buscador de Claude no puede acceder a atresplayer.com', url: 'https://atresplayer.com/', tipo: 'buscador', evidencia: RECHAZO });
+    expect(bloqueo.motivo).not.toMatch(/HTTP/);
+    expect(veto).toEqual({ tipo: 'buscador', host: 'atresplayer.com', consultado: FECHA, url: 'https://atresplayer.com/', evidencia: RECHAZO });
     const bloqueados = { [clave]: bloqueo, 'atresplayer.com': { fecha: FECHA, estado_http: 403, motivo: 'HTTP 403', url: 'https://atresplayer.com/' } };
-    expect(VIGENCIA_BUSCADOR_DIAS).toBe(7);
+    // Read from the agent's answer, not confirmed from the tool: its own day only (a run of the same date), searched again the next day.
+    expect(VIGENCIA_BUSCADOR_DIAS).toBe(1);
     expect(Object.keys(bloqueosBuscador(bloqueados, FECHA))).toEqual(['atresplayer.com']);
-    expect(Object.keys(bloqueosBuscador(bloqueados, '2026-11-19'))).toEqual(['atresplayer.com']);
-    expect(bloqueosBuscador(bloqueados, '2026-11-20')).toEqual({});
+    expect(bloqueosBuscador(bloqueados, '2026-11-14')).toEqual({});
+    // A record dated after the run date (a later day, read by a backfill run of an earlier one) does not apply.
     expect(bloqueosBuscador(bloqueados, '2026-11-12')).toEqual({});
     // Only the key buscador:<host> with tipo buscador counts; the fetcher never sees it.
     expect(bloqueosBuscador({ 'atresplayer.com': bloqueo }, FECHA)).toEqual({});
     expect(Object.keys(bloqueosDelDia(bloqueados, FECHA))).toEqual(['atresplayer.com']);
+  });
+
+  it('keeps the later date when a backfill run of an earlier day finds the same refusal', () => {
+    const reciente = registroBuscador('atresplayer.com', FECHA, RECHAZO).bloqueo;
+    const atrasado = registroBuscador('atresplayer.com', '2026-11-10', RECHAZO, reciente);
+    expect(atrasado.bloqueo).toBe(reciente);
+    // The guide of that earlier run still lists what it saw, with its own date.
+    expect(atrasado.veto.consultado).toBe('2026-11-10');
+    expect(registroBuscador('atresplayer.com', '2026-11-14', RECHAZO, reciente).bloqueo.fecha).toBe('2026-11-14');
+  });
+
+  it('matches a refused host and its subdomains, the same rule in answers and up front', () => {
+    expect(bajoRechazo('rtve.es', 'rtve.es')).toBe(true);
+    expect(bajoRechazo('www.rtve.es', 'rtve.es')).toBe(true);
+    expect(bajoRechazo('play.rtve.es', 'rtve.es')).toBe(true);
+    expect(bajoRechazo('rtve.es', 'play.rtve.es')).toBe(false);
+    expect(bajoRechazo('nortve.es', 'rtve.es')).toBe(false);
+    // A refusal of a subdomain is not a refusal of the task's whole host.
+    const sub = RECHAZO.replace('atresplayer.com', 'play.atresplayer.com');
+    expect(bloqueoBuscador(tarea, respuesta((c) => ({ ...c, error: sub })))).toBeUndefined();
+    expect(bloqueoBuscador({ ...tarea, hosts: ['play.atresplayer.com'] }, respuesta())).toEqual({ host: 'atresplayer.com', evidencia: RECHAZO });
+  });
+
+  it('finds an equal-search query refused for the four parties of its kind alike, and nothing less', () => {
+    const tareas = ['frente-amplio', 'pp', 'psoe', 'vox'].map((partido) => ({
+      partido,
+      consultas: [
+        { texto: `${partido} a`, motor: 'WebSearch', dominios: [] },
+        { texto: `${partido} b`, motor: 'WebSearch', dominios: ['atresplayer.com'] },
+      ],
+    }));
+    const partidos = tareas.map((t) => t.partido);
+    const respuestas = (cambiar: (p: string) => Record<string, unknown> = () => ({})) =>
+      tareas.map((t) => ({
+        consultas: [
+          { texto: t.consultas[0]!.texto, estado: 'ok' },
+          { texto: t.consultas[1]!.texto, estado: 'error', nota: 'falló', error: RECHAZO, ...cambiar(t.partido) },
+        ],
+      }));
+    expect([...bloqueosBuscadorIguales(tareas, respuestas(), partidos)]).toEqual([[1, { host: 'atresplayer.com', evidencia: RECHAZO }]]);
+    // One party paraphrased, or searched it: not a block for any.
+    expect(bloqueosBuscadorIguales(tareas, respuestas((p) => (p === 'vox' ? { error: PARAFRASIS, nota: PARAFRASIS } : {})), partidos).size).toBe(0);
+    expect(bloqueosBuscadorIguales(tareas, respuestas((p) => (p === 'pp' ? { estado: 'ok', error: null } : {})), partidos).size).toBe(0);
+    // A query without domains, a task missing, or a refusal of a host the query did not reach.
+    expect(bloqueosBuscadorIguales(tareas.map((t) => ({ ...t, consultas: [t.consultas[0]!, { ...t.consultas[1]!, dominios: [] }] })), respuestas(), partidos).size).toBe(0);
+    expect(bloqueosBuscadorIguales(tareas.slice(1), respuestas().slice(1), partidos).size).toBe(0);
+    expect(bloqueosBuscadorIguales(tareas, respuestas(() => ({ error: RECHAZO.replace('atresplayer.com', 'otro.es') })), partidos).size).toBe(0);
   });
 
   it('lists it for review, never written to fuentes.json, like an anti-bot block', () => {

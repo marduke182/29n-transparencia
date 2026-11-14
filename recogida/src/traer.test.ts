@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Traedor, USER_AGENT, bloqueosDelDia, decodificarCuerpo, crearFetchSeguro, direccionInterna, firmaAntibots, gruposIPv6, guardarVetos, leerRobots, limpiarEvidencia, MAX_EVIDENCIA, lookupPublico, motivoBloqueo, motivoHostNoPublico, permitido, vetoClaude } from './traer.ts';
+import { Traedor, USER_AGENT, bloqueosDelDia, escribirBloqueados, leerBloqueados, decodificarCuerpo, crearFetchSeguro, direccionInterna, firmaAntibots, gruposIPv6, guardarVetos, leerRobots, limpiarEvidencia, MAX_EVIDENCIA, lookupPublico, motivoBloqueo, motivoHostNoPublico, permitido, vetoClaude } from './traer.ts';
 
 type Ruta = { status: number; body?: string; headers?: Record<string, string> };
 
@@ -162,6 +162,26 @@ describe('Traedor', () => {
     expect((await traedor.traer('https://medio.es/z')).estado).toBe('bloqueado');
     expect(llamadas).toEqual([]);
     expect(bloqueosDelDia(previos, '2026-11-11')).toEqual({});
+  });
+
+  it('keeps the search-tool refusals (buscador:<host>) of bloqueados.json, apart from its own blocks of the same host', async () => {
+    const carpeta = await mkdtemp(join(tmpdir(), 'n29-bloqueados-'));
+    const ruta = join(carpeta, 'bloqueados.json');
+    const buscador = { fecha: '2026-11-10', estado_http: null, motivo: 'el buscador de Claude no puede acceder a medio.es', url: 'https://medio.es/', tipo: 'buscador' as const, evidencia: 'e' };
+    await escribirBloqueados(ruta, { 'buscador:medio.es': buscador });
+    const todos = await leerBloqueados(ruta);
+    // The fetcher is not given the refusal: it asks medio.es as usual, and records its own 403 under the host.
+    const { fn, llamadas } = fetchFalso({ 'https://medio.es/robots.txt': { status: 200, body: '' }, 'https://medio.es/a': { status: 403, body: 'no' } });
+    const traedor = new Traedor({ fecha: '2026-11-10', fetch: fn, ...sinEspera(), bloqueados: bloqueosDelDia(todos, '2026-11-10') });
+    expect(traedor.bloqueados).toEqual({});
+    expect((await traedor.traer('https://medio.es/a')).estado).toBe('bloqueado');
+    expect(llamadas.length).toBeGreaterThan(0);
+    // How every stage writes it back (29n-recogida.ts, diario.ts sondear): both kept.
+    await escribirBloqueados(ruta, { ...todos, ...traedor.bloqueados });
+    const despues = await leerBloqueados(ruta);
+    expect(Object.keys(despues)).toEqual(['buscador:medio.es', 'medio.es']);
+    expect(despues['buscador:medio.es']).toEqual(buscador);
+    await rm(carpeta, { recursive: true, force: true });
   });
 });
 

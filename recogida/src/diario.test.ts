@@ -215,6 +215,44 @@ describe('videosDelDia', () => {
 });
 
 describe('candidatosDeBusqueda', () => {
+  it('uses an answer only for its own file\'s task, never a blocked or refused one, and nothing on a refused host', () => {
+    const consultas = PARTIDOS.map((partido) => ({ partido, terminos: [partido], excluir: [] }));
+    const tarea = (emisor: string, host: string, extra = {}) => ({ emisor, nombre: emisor, hosts: [host], consultas, busquedas: consultasFuente([host], consultas), desde: '2026-11-08', hasta: FECHA, ...extra });
+    const rechazo = "API Error 400: The following domains are not accessible to our user agent: ['rtve.es']";
+    const descubierto = {
+      fecha: FECHA,
+      desde: '2026-11-08',
+      candidatos: [],
+      tareas_busqueda: [tarea('medio', 'medio.es'), tarea('rtve', 'rtve.es'), tarea('antes', 'antes.es', { bloqueada: { host: 'antes.es', estado_http: null, fecha: FECHA, motivo: 'el buscador de Claude no puede acceder a antes.es' } })],
+      omitidos: [],
+      solo_buzon: [],
+      fallos: [],
+      bloqueados: {},
+    } as unknown as Descubrimiento;
+    const resultado = candidatosDeBusqueda({
+      fecha: FECHA,
+      descubierto,
+      porFuente: [
+        // medio.json claims to be rtve's answer: not used, whatever it lists.
+        { archivo: 'medio.json', salida: { emisor: 'rtve', candidatos: [{ url: 'https://medio.es/a' }, { url: 'https://rtve.es/a' }] } },
+        // rtve's own answer, refused for the four parties: nothing from it.
+        {
+          archivo: 'rtve.json',
+          salida: { emisor: 'rtve', candidatos: [{ url: 'https://rtve.es/b' }], consultas: descubierto.tareas_busqueda[1]!.busquedas.map((b) => ({ partido: b.partido, texto: b.texto, estado: 'error', error: rechazo })) },
+        },
+        { archivo: 'antes.json', salida: { emisor: 'antes', candidatos: [{ url: 'https://antes.es/c' }] } },
+      ],
+      porEquidad: [{ archivo: 'criticos.pp.json', salida: { busqueda: 'diario-2026-11-10-criticos', partido: 'pp', resultados: [{ url: 'https://rtve.es/d' }, { url: 'https://play.rtve.es/e' }, { url: 'https://medio.es/f' }] } }],
+      emisores: [
+        { id: 'medio', nombre: 'Medio', hosts: ['medio.es'], tipo: 'medio' },
+        { id: 'rtve', nombre: 'RTVE', hosts: ['rtve.es'], tipo: 'medio' },
+      ],
+      hostsBuscador: ['rtve.es'],
+    });
+    expect(resultado.candidatos.map((c) => c.url_canonica)).toEqual(['https://medio.es/f']);
+    expect(resultado.fallos).toEqual([{ emisor: 'medio', listado: 'busqueda:medio.json', motivo: 'la respuesta dice ser de otro emisor (rtve): no se usa' }]);
+  });
+
   it('keeps per-source results on that source only, equal-search results anywhere, and skips listed URLs', () => {
     const descubierto = {
       fecha: FECHA,
@@ -1294,23 +1332,57 @@ describe('faltasBusqueda', () => {
   });
 
   it('needs no answer for a source task blocked up front, and marks the same block for the four parties', () => {
-    const vigentes = { 'b.es': { fecha: '2026-11-08', estado_http: 400, motivo: `el buscador de Claude no puede acceder a b.es: ${RECHAZO}` } };
+    const vigentes = { 'b.es': { fecha: FECHA, estado_http: null, motivo: 'el buscador de Claude no puede acceder a b.es' } };
+    const marca = { host: 'b.es', estado_http: null, fecha: FECHA, motivo: 'el buscador de Claude no puede acceder a b.es' };
     const marcadas = marcarBloqueadasBuscador(fuentes, iguales, vigentes);
     expect(marcadas.fuentes[0]).toBe(fuenteA);
-    expect(marcadas.fuentes[1]!.bloqueada).toEqual({ host: 'b.es', ...vigentes['b.es'] });
+    expect(marcadas.fuentes[1]!.bloqueada).toEqual(marca);
     // Equal searches: only the WebSearch query restricted to b.es, alike in the four tasks of each kind; an earlier block stays.
     for (const tarea of marcadas.iguales) {
       expect(tarea.consultas[0]!.bloqueada).toBeUndefined();
-      expect(tarea.consultas[1]!.bloqueada).toEqual(tarea.tipo === 'bulos' ? bloqueada : { host: 'b.es', ...vigentes['b.es'] });
+      expect(tarea.consultas[1]!.bloqueada).toEqual(tarea.tipo === 'bulos' ? bloqueada : marca);
     }
     const webFetch = marcarBloqueadasBuscador([], [{ ...iguales[0]!, consultas: [{ texto: 'b.es/x', motor: 'WebFetch', dominios: [] }] }], vigentes);
     expect(webFetch.iguales[0]!.consultas[0]!.bloqueada).toBeUndefined();
+    // A subdomain of a refused host is marked too (bajoRechazo, the rule used on the answers).
+    expect(marcarBloqueadasBuscador([{ ...fuenteB, hosts: ['www.b.es'] }], [], vigentes).fuentes[0]!.bloqueada).toEqual(marca);
     const revision = revisarBusqueda({ ...base, fuentes: marcadas.fuentes, iguales: marcadas.iguales, porFuente: (emisor) => (emisor === 'b' ? undefined : respuestaFuente(fuenteA)), porIgual: respuestaIgual });
     expect(revision.faltas).toEqual([]);
-    expect(revision.buscador).toEqual([{ salida: 'busqueda/b.json', emisor: 'b', host: 'b.es', evidencia: vigentes['b.es'].motivo, fecha: '2026-11-08', previa: true }]);
-    expect(textoBuscador(revision.buscador)).toContain('- busqueda/b.json: no se busca hoy, para ninguno de los cuatro partidos (b.es, bloqueo del buscador registrado el 2026-11-08)');
+    expect(revision.buscador).toEqual([{ salida: 'busqueda/b.json', emisor: 'b', host: 'b.es', evidencia: marca.motivo, fecha: FECHA, previa: true }]);
+    expect(textoBuscador(revision.buscador)).toContain(`- busqueda/b.json: no se busca hoy, para ninguno de los cuatro partidos (b.es, rechazo del buscador visto antes hoy, el ${FECHA})`);
     // It plans no web search either.
     expect(busquedasWebPrevistas(marcadas.fuentes, [])).toBe(busquedasWebPrevistas([fuenteA], []));
+  });
+
+  it('never applies a refusal in advance to a party website', () => {
+    const vigentes = { 'b.es': { fecha: FECHA, estado_http: null, motivo: 'el buscador de Claude no puede acceder a b.es' } };
+    const emisores = [{ id: 'b', hosts: ['b.es'], tipo: 'partido' }];
+    const marcadas = marcarBloqueadasBuscador(fuentes, iguales, vigentes, emisores);
+    expect(marcadas.fuentes).toEqual(fuentes);
+    for (const tarea of marcadas.iguales) expect(tarea.consultas[1]!.bloqueada).toEqual(tarea.tipo === 'bulos' ? bloqueada : undefined);
+    // On the day it is seen it still counts: the four answers are what decides.
+    const revision = revisarBusqueda({ ...base, porFuente: (emisor) => (emisor === 'b' ? respuestaFuente(fuenteB, rechazada) : respuestaFuente(fuenteA)) });
+    expect(revision.buscador.map((b) => b.host)).toEqual(['b.es']);
+  });
+
+  it('takes an equal-search query refused for the four parties of its kind as blocked for the four, and only then', () => {
+    const conRechazo = (cambiar: (t: TareaEquidad) => Record<string, unknown> = () => ({})) => (tarea: TareaEquidad): Respuesta => {
+      const r = respuestaIgual(tarea) as { contenido: { resultados: unknown[]; consultas: Record<string, unknown>[] } };
+      if (tarea.tipo !== 'criticos') return r;
+      return { contenido: { ...r.contenido, consultas: r.contenido.consultas.map((c, i) => (i === 1 ? { ...c, estado: 'error', error: RECHAZO, ...cambiar(tarea) } : c)) } };
+    };
+    const revision = revisarBusqueda({ ...base, porIgual: conRechazo(), fecha: FECHA });
+    expect(revision.faltas).toEqual([]);
+    expect(revision.buscadorIguales).toEqual([{ tipo: 'criticos', indice: 1, host: 'b.es', evidencia: RECHAZO }]);
+    const criticos = revision.iguales.filter((t) => t.tipo === 'criticos');
+    expect(criticos.map((t) => t.consultas[1]!.bloqueada)).toEqual(PARTIDOS.map(() => ({ host: 'b.es', estado_http: null, fecha: FECHA, motivo: 'el buscador de Claude no puede acceder a b.es' })));
+    expect(revision.iguales.filter((t) => t.tipo === 'defensores').every((t) => !t.consultas[1]!.bloqueada)).toBe(true);
+    expect(textoBuscador([], revision.buscadorIguales)).toBe(`- búsqueda igual criticos, consulta 2: el buscador de Claude no puede acceder a b.es para los cuatro partidos; queda bloqueada para los cuatro: ${RECHAZO}\n`);
+    // One party paraphrased: the four tasks of that kind are redone, nothing is blocked.
+    const parafrasis = revisarBusqueda({ ...base, porIgual: conRechazo((t) => (t.partido === 'vox' ? { error: 'el dominio b.es no es accesible' } : {})) });
+    expect(parafrasis.buscadorIguales).toEqual([]);
+    expect(parafrasis.faltas).toEqual(PARTIDOS.map((p) => `equidad/criticos.${p}.json: incompleta (consulta 2 «${p} criticos b»: error)`));
+    expect(parafrasis.reintentables.iguales.map((t) => t.salida)).toEqual(PARTIDOS.map((p) => `equidad/criticos.${p}.json`));
   });
 });
 

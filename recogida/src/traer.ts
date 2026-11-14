@@ -234,6 +234,8 @@ export interface Bloqueo {
   url: string;
   /** buscador: Claude's web search refused the host (key `buscador:<host>`, bloqueos.ts); never given to a Traedor. */
   tipo?: 'buscador';
+  /** buscador: the search tool's error, as the agent copied it. */
+  evidencia?: string;
 }
 
 export type Respuesta =

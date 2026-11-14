@@ -18,8 +18,8 @@
  * - rechazoBuscador, bloqueoBuscador, bloqueosBuscador: a host that refuses
  *   Claude's web search (tipo buscador), recognised only from the tool's own
  *   error copied verbatim, recorded in bloqueados.json and bloqueos-guia.json,
- *   and applied up front for VIGENCIA_BUSCADOR_DIAS. Listed for review, like
- *   anti-bot blocks: never written to fuentes.json alone.
+ *   and applied up front for VIGENCIA_BUSCADOR_DIAS (its own day only).
+ *   Listed for review, like anti-bot blocks: never written to fuentes.json alone.
  */
 import type { Emisor } from './descubrir.ts';
 import { hostDe, hostEn, limpiarEvidencia, vetoClaude, type Bloqueo as BloqueoTraedor, type Traedor, type VetoGuia } from './traer.ts';
@@ -214,6 +214,12 @@ export async function revisarBloqueos(emisores: readonly Emisor[], traedor: Pick
  * `API Error 400: The following domains are not accessible to our user agent: ['atresplayer.com']`.
  * Only this English text, with its list of quoted domains, counts: a
  * paraphrase or a translation by the model is not evidence of a block.
+ *
+ * The text comes from the agent's answer (`error` or `nota`), not from a record
+ * of the tool call itself: the search pass keeps none (its output is the final
+ * JSON only, and the settings disable every hook). So a refusal applies only on
+ * the day it is seen (VIGENCIA_BUSCADOR_DIAS = 1): the next day the source is
+ * searched again.
  */
 const RECHAZO_BUSCADOR = /(?:API Error \d{3}: )?The following domains are not accessible to our user agent: \[((?:\s*(?:'[^'\s,\]]+'|"[^"\s,\]]+")\s*,?)+)\]/;
 
@@ -228,6 +234,30 @@ export function rechazoBuscador(texto: unknown): { hosts: string[]; evidencia: s
 }
 
 /**
+ * Whether a host a query reaches falls under a refused host: the same host
+ * (without www.) or one of its subdomains. The one rule for finding a refusal
+ * in an answer and for applying a recorded one.
+ */
+export const bajoRechazo = (host: string, rechazado: string) => hostEn(host.toLowerCase().replace(/^www\./, ''), [rechazado]);
+
+/** The refusal of one reported query: the hosts it lists that the query reached (`hosts`), and the error text. */
+function rechazoDeConsulta(hecha: Obj | undefined, hosts: readonly string[]): { hosts: string[]; evidencia: string } | undefined {
+  if (!hecha || hecha.estado !== 'error') return undefined;
+  const rechazo = rechazoBuscador(hecha.error) ?? rechazoBuscador(hecha.nota);
+  if (!rechazo) return undefined;
+  return { hosts: rechazo.hosts.filter((r) => hosts.some((h) => bajoRechazo(h, r))), evidencia: rechazo.evidencia };
+}
+
+const colapsar = (t: unknown) => (typeof t === 'string' ? t.replace(/\s+/g, ' ').trim() : undefined);
+
+/** The host refused in every one of `rechazos` (the first in order), with the first error text; undefined if one is missing. */
+function comun(rechazos: ({ hosts: string[]; evidencia: string } | undefined)[]): { host: string; evidencia: string } | undefined {
+  if (!rechazos.length || rechazos.some((r) => !r)) return undefined;
+  const hosts = rechazos.reduce<string[]>((acc, r, i) => (i === 0 ? r!.hosts : acc.filter((h) => r!.hosts.includes(h))), []);
+  return hosts.length ? { host: [...hosts].sort()[0]!, evidencia: rechazos[0]!.evidencia } : undefined;
+}
+
+/**
  * A source task (busqueda/<emisor>.json) refused by the search tool: its
  * answer reports every planned query, one per party, with estado "error" and
  * the tool's refusal copied verbatim in `error` or `nota`, all naming the same
@@ -239,38 +269,59 @@ export function bloqueoBuscador(
   tarea: { hosts: readonly string[]; busquedas: readonly { partido: string; texto: string }[] },
   contenido: unknown,
 ): { host: string; evidencia: string } | undefined {
-  if (typeof contenido !== 'object' || contenido === null || !Array.isArray((contenido as Obj).consultas) || !tarea.busquedas.length) return undefined;
-  const hechas = ((contenido as Obj).consultas as unknown[]).filter(esObjeto);
-  const colapsar = (t: unknown) => (typeof t === 'string' ? t.replace(/\s+/g, ' ').trim() : undefined);
-  const deLaTarea = (host: string) => hostEn(host, [...tarea.hosts]) || tarea.hosts.some((propio) => hostEn(propio, [host]));
-  let comunes: string[] | undefined;
-  let evidencia: string | undefined;
-  for (const busqueda of tarea.busquedas) {
-    const hecha = hechas.find((h) => h.partido === busqueda.partido && colapsar(h.texto) === colapsar(busqueda.texto));
-    if (!hecha || hecha.estado !== 'error') return undefined;
-    const rechazo = rechazoBuscador(hecha.error) ?? rechazoBuscador(hecha.nota);
-    if (!rechazo) return undefined;
-    const hosts = rechazo.hosts.filter(deLaTarea);
-    comunes = comunes === undefined ? hosts : comunes.filter((h) => hosts.includes(h));
-    evidencia ??= rechazo.evidencia;
-    if (!comunes.length) return undefined;
-  }
-  return comunes?.length && evidencia ? { host: comunes[0]!, evidencia } : undefined;
+  if (!esObjeto(contenido) || !Array.isArray(contenido.consultas) || !Array.isArray(tarea.busquedas) || !tarea.busquedas.length) return undefined;
+  const hechas = (contenido.consultas as unknown[]).filter(esObjeto);
+  return comun(tarea.busquedas.map((b) => rechazoDeConsulta(hechas.find((h) => h.partido === b.partido && colapsar(h.texto) === colapsar(b.texto)), tarea.hosts)));
 }
 
 /**
- * Days a search-tool refusal is applied up front, from the day it was recorded
- * (that day included): the queries reaching the host are marked `bloqueada` and
- * not run. Then they run once again; a new refusal is recorded with its new date.
+ * The queries of one kind of equal search refused by the search tool for the
+ * four parties alike: for each query position, the four answers report that
+ * query (same text as its own task) with estado "error" and the tool's
+ * refusal, verbatim, naming the same host among the query's `dominios`. Only
+ * WebSearch queries restricted to domains. Index → host and error text.
  */
-export const VIGENCIA_BUSCADOR_DIAS = 7;
+export function bloqueosBuscadorIguales(
+  tareas: readonly { partido: string; consultas: readonly { texto: string; motor: string; dominios: readonly string[]; bloqueada?: unknown }[] }[],
+  respuestas: readonly unknown[],
+  partidos: readonly string[],
+): Map<number, { host: string; evidencia: string }> {
+  const salida = new Map<number, { host: string; evidencia: string }>();
+  if (tareas.length !== partidos.length || partidos.some((p) => tareas.filter((t) => t.partido === p).length !== 1)) return salida;
+  const n = tareas[0]!.consultas.length;
+  if (tareas.some((t) => t.consultas.length !== n)) return salida;
+  for (let i = 0; i < n; i++) {
+    const rechazos = tareas.map((tarea, k) => {
+      const consulta = tarea.consultas[i]!;
+      if (consulta.bloqueada || consulta.motor !== 'WebSearch' || !consulta.dominios.length) return undefined;
+      const respuesta = respuestas[k];
+      const hecha = esObjeto(respuesta) && Array.isArray(respuesta.consultas) ? respuesta.consultas[i] : undefined;
+      if (!esObjeto(hecha) || colapsar(hecha.texto) !== colapsar(consulta.texto)) return undefined;
+      return rechazoDeConsulta(hecha, consulta.dominios);
+    });
+    const encontrado = comun(rechazos);
+    if (encontrado) salida.set(i, encontrado);
+  }
+  return salida;
+}
+
+/**
+ * Days a search-tool refusal applies from the day it was recorded (that day
+ * included). One: the refusal is read from the agent's answer, not confirmed
+ * from the tool itself, so it is respected on its own day only (a run of the
+ * same date marks it up front); the next day the source is searched again.
+ */
+export const VIGENCIA_BUSCADOR_DIAS = 1;
 
 /** The bloqueados.json key of a search-tool refusal: apart from the fetcher's own blocks of the same host. */
 export const claveBuscador = (host: string) => `buscador:${host}`;
 
+/** The note of a query or task blocked by a search-tool refusal: no HTTP status, the same words for the four parties. */
+export const motivoBuscador = (host: string) => `el buscador de Claude no puede acceder a ${host}`;
+
 const diasEntre = (desde: string, hasta: string) => Math.round((Date.parse(`${hasta}T00:00:00Z`) - Date.parse(`${desde}T00:00:00Z`)) / 86_400_000);
 
-/** Search-tool refusals in force on the run date (recorded within VIGENCIA_BUSCADOR_DIAS, not after it), by host. */
+/** Search-tool refusals in force on the run date (recorded within VIGENCIA_BUSCADOR_DIAS, never after the run date), by host. */
 export function bloqueosBuscador(bloqueados: Record<string, BloqueoTraedor>, fecha: string): Record<string, BloqueoTraedor> {
   const vigentes: Record<string, BloqueoTraedor> = {};
   for (const [clave, bloqueo] of Object.entries(bloqueados).sort(([a], [b]) => a.localeCompare(b))) {
@@ -282,14 +333,15 @@ export function bloqueosBuscador(bloqueados: Record<string, BloqueoTraedor>, fec
   return vigentes;
 }
 
-/** What a search-tool refusal found today records: its bloqueados.json entry and its bloqueos-guia.json veto, under claveBuscador(host). */
-export function registroBuscador(host: string, fecha: string, evidencia: string): { clave: string; bloqueo: BloqueoTraedor; veto: VetoGuia } {
+/**
+ * What a search-tool refusal found on `fecha` records: its bloqueados.json
+ * entry and its bloqueos-guia.json veto, under claveBuscador(host). A record
+ * already there with a later date (a backfill run of an earlier day) is kept.
+ */
+export function registroBuscador(host: string, fecha: string, evidencia: string, previo?: BloqueoTraedor): { clave: string; bloqueo: BloqueoTraedor; veto: VetoGuia } {
   const url = `https://${host}/`;
-  return {
-    clave: claveBuscador(host),
-    bloqueo: { fecha, estado_http: 400, motivo: `el buscador de Claude no puede acceder a ${host}: ${evidencia}`, url, tipo: 'buscador' },
-    veto: { tipo: 'buscador', host, consultado: fecha, url, evidencia, estado_http: 400 },
-  };
+  const bloqueo: BloqueoTraedor = previo?.tipo === 'buscador' && previo.fecha > fecha ? previo : { fecha, estado_http: null, motivo: motivoBuscador(host), url, tipo: 'buscador', evidencia };
+  return { clave: claveBuscador(host), bloqueo, veto: { tipo: 'buscador', host, consultado: fecha, url, evidencia } };
 }
 
 type Obj = Record<string, unknown>;
