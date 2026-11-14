@@ -30,6 +30,7 @@
 #   N29_CLAUDE           claude binary (default: claude), version 2.1.322 exactly (N29_CLAUDE_VERSION_OK=1 for a newer one)
 #   N29_RAMA_BASE        base branch (default: master), N29_REMOTO (default: origin)
 #   N29_LIMITE_CLAUDE_S, N29_LIMITE_VIDEO_S (above 14400), N29_MODELO_WHISPER   optional
+#   N29_PARALELO         Claude calls at the same time (default 4, at least 1; 1: one after another)
 #   N29_GH_TOKEN         optional: the dedicated token for the push and the PR, used only there
 #   N29_EXIGIR_TOKEN     1: refuse to start without N29_GH_TOKEN (default 0: the machine's git and gh credentials)
 #
@@ -218,6 +219,9 @@ else
   WT="$N29_WORKTREES/29n-diario-$FECHA"
 fi
 LIMITE_CLAUDE="${N29_LIMITE_CLAUDE_S:-10800}"
+# How many Claude calls (or classification batches) run at the same time; 1 runs them one after another, as before.
+PARALELO="${N29_PARALELO:-4}"
+case "$PARALELO" in '' | *[!0-9]* | 0*) die "N29_PARALELO debe ser un número entero mayor que 0" ;; esac
 # The outer limit per video exceeds the sum of the inner ones (2 × 30 min of yt-dlp + 3 h of Whisper = 4 h).
 LIMITE_VIDEO="${N29_LIMITE_VIDEO_S:-18000}"
 export N29_SITIO="$WT" N29_CACHE N29_BUZON
@@ -506,12 +510,15 @@ huellas_protegidas() {
   fi
   if [ -f "$N29_CACHE/bloqueados.json" ]; then shasum -a 256 "$N29_CACHE/bloqueados.json"; fi
 }
-sellar() { huellas_protegidas "$1" >"$PRIV/sello.txt"; }
+# Each session keeps its seal in its own folder (dir_sesion), so sessions that run at the same time never share one.
+sellar() { mkdir -p "$(dir_sesion "$1")" && huellas_protegidas "$1" >"$(dir_sesion "$1")/sello.txt"; }
 verificar_sello() {
-  huellas_protegidas "$1" >"$PRIV/sello.ahora.txt"
-  if ! cmp -s "$PRIV/sello.txt" "$PRIV/sello.ahora.txt"; then
+  local d
+  d="$(dir_sesion "$1")"
+  huellas_protegidas "$1" >"$d/sello.ahora.txt"
+  if ! cmp -s "$d/sello.txt" "$d/sello.ahora.txt"; then
     echo "archivos protegidos cambiados durante la pasada de Claude:"
-    diff "$PRIV/sello.txt" "$PRIV/sello.ahora.txt" || true
+    diff "$d/sello.txt" "$d/sello.ahora.txt" || true
     return 1
   fi
 }
@@ -586,15 +593,21 @@ opciones_sesion() {
     *) SESION=(--pasada "$1") ;;
   esac
 }
+# dir_sesion <nombre>: the session's own folder in $PRIV (its configuration's path and sha256, its seal, the
+# log, cost and valid batches of each call). Nothing in it is shared with another session.
+dir_sesion() { printf '%s/sesion-%s' "$PRIV" "$1"; }
 preparar_conf() {
-  local nombre="$1"
+  local nombre="$1" d
+  d="$(dir_sesion "$nombre")"
+  rm -rf "$d" && mkdir -p "$d" || return $?
   CONF="$(real "$(mktemp -d "${TMPDIR:-/tmp}/29n-claude.XXXXXX")")" || return $?
+  printf '%s\n' "$CONF" >"$d/conf"
   comprobar_separadas "$CONF" "$N29_CACHE" "$N29_BUZON" "$N29_WORKTREES" "$T" "$PRIV" || return 1
   opciones_sesion "$nombre"
   glue claude --dir "$CONF" "${SESION[@]}" || return $?
   mkdir "$CONF/vacio" || return $?
   chmod 444 "$CONF"/*.json "$CONF"/*.txt && chmod 555 "$CONF/vacio" "$CONF" || return $?
-  (cd "$CONF" && find . -maxdepth 1 -type f -print | LC_ALL=C sort | xargs shasum -a 256) >"$PRIV/conf.sha"
+  (cd "$CONF" && find . -maxdepth 1 -type f -print | LC_ALL=C sort | xargs shasum -a 256) >"$d/conf.sha"
 }
 borrar_conf() {
   [ -n "${CONF:-}" ] || return 0
@@ -669,101 +682,209 @@ prompts_pasada() {
   printf '%s' "$n"
 }
 
-claude_pasada() {
-  local pasada="$1" codigo=0 resto busquedas herramientas modelo sin_web="" n i salidas=() segundos coste salida
+# ------------------------------------------------------------------ Claude sessions
+#
+# A session (a pass, one classification batch, the facts, one party's adjudication) is one or more `claude -p`
+# calls, one per prompt. Its steps: sesion_preparar (configuration, checked), sellar, sesion_llamadas (the calls),
+# verificar_sello, sesion_cerrar (the script checks and writes the answers). PARALELO (N29_PARALELO) calls run
+# at the same time; the facts' calls always one after another (each reads the facts of the earlier ones). With
+# PARALELO 1 everything runs one after another, as before. The calls' logs go to diario.log in call order.
+
+# Background jobs, at most a given number at a time: bin/paralelo.sh (lanzar, esperar_hueco, esperar_trabajos).
+. "$RECOGIDA/bin/paralelo.sh"
+
+# sesion_preparar <nombre>: the configuration of a session, built and checked (live: kept in $CONF until the end;
+# --seco: copied for the audit and removed, as before).
+sesion_preparar() {
+  local pasada="$1" busquedas
   preparar_conf "$pasada" || return $?
-  (cd "$CONF" && shasum -a 256 -c --status "$PRIV/conf.sha") || { echo "la configuración de Claude cambió antes de usarla"; return 1; }
-  herramientas="$(herramientas_pasada "$pasada")" || return 1
+  (cd "$CONF" && shasum -a 256 -c --status "$(dir_sesion "$pasada")/conf.sha") || { echo "la configuración de Claude cambió antes de usarla"; return 1; }
+  herramientas_pasada "$pasada" >/dev/null || return 1
   carpetas_pasada || return 1
-  modelo="$(modelo_pasada)" || return 1
-  n="$(prompts_pasada)" || return 1
-  # A pass without WebFetch also has it switched off in Claude Code itself (on top of --tools and the deny rule).
-  case ",$herramientas," in *,WebFetch,*) ;; *) sin_web=1 ;; esac
+  modelo_pasada >/dev/null || return 1
+  prompts_pasada >"$(dir_sesion "$pasada")/n" || return 1
+  if [ "$SECO" = 1 ]; then
+    auditar_conf "$pasada" || return $?
+    CONF="$CONF" perl -pi -e 's{\Q$ENV{CONF}\E}{<CONF>}g' "$EJ/claude/$pasada".* || return $?
+    borrar_conf
+    return 0
+  fi
   # One WebSearch cap per call, sized for its tasks (diario.ts, limiteBusquedasWeb).
   busquedas="$(cat "$CONF/busquedas-web.txt")" || return 1
   case "$busquedas" in '' | *[!0-9]* | 0*) echo "límite de búsquedas no válido: $busquedas"; return 1 ;; esac
-  sellar "$pasada" || return $?
-  # One call per prompt (a batch). --restricted ignores user, project and local settings files: only --settings
-  # applies. The answer comes back on stdout as structured output (--json-schema); the pass writes nothing.
-  # Money never decides whether a call is made: --max-budget-usd (N29_PRESUPUESTO_USD, at least 100) only guards
-  # each call against a runaway, far above what the largest one costs. N29_LIMITE_CLAUDE_S is for the whole
-  # session; each call gets the time left. What Claude Code reports each call cost (total_cost_usd) is recorded in
-  # gasto.tsv (session, call, reported cost, seconds), for information only. A call that fails, or is not made, leaves its answers missing: the gate after
-  # the pass retries them or stops the day.
-  local inicio=$SECONDS entrada tope huella guardado t0
+}
+# cargar_sesion <nombre>: CONF, HERRAMIENTAS, MODELO, BUSQUEDAS, SIN_WEB, ADD_DIRS and N of a prepared live session.
+cargar_sesion() {
+  local d
+  d="$(dir_sesion "$1")"
+  CONF="$(cat "$d/conf")" && N="$(cat "$d/n")" || return 1
+  HERRAMIENTAS="$(herramientas_pasada "$1")" && MODELO="$(modelo_pasada)" && BUSQUEDAS="$(cat "$CONF/busquedas-web.txt")" || return 1
+  carpetas_pasada || return 1
+  # A pass without WebFetch also has it switched off in Claude Code itself (on top of --tools and the deny rule).
+  SIN_WEB=""
+  case ",$HERRAMIENTAS," in *,WebFetch,*) ;; *) SIN_WEB=1 ;; esac
+}
+
+# llamada_claude <pasada> <i> <segundos> <entrada> <salida> <guardado>: one call of a live session, its answer on
+# stdout into <salida>. --restricted ignores user, project and local settings files: only --settings applies.
+# Money never decides whether a call is made: --max-budget-usd (N29_PRESUPUESTO_USD, at least 100) only guards
+# each call against a runaway. What Claude Code reports the call cost (total_cost_usd) goes to the session's
+# gasto-<i>.tsv (session, call, reported cost, seconds), for information only; a batch to keep for a second
+# round, to validos-<i>.tsv. A call that fails leaves its answers missing: the gate after the pass decides.
+llamada_claude() {
+  local pasada="$1" i="$2" segundos="$3" entrada="$4" salida="$5" guardado="$6" d t0 coste tope
+  d="$(dir_sesion "$pasada")"
   tope="$(awk -v p="$N29_PRESUPUESTO_USD" 'BEGIN { printf "%.2f", (p > 100 ? p : 100) }')"
-  : >"$PRIV/gasto.nuevo"
-  : >"$PRIV/validos.tsv"
+  t0=$SECONDS
+  (
+    cd "$CONF/vacio" &&
+      con_limite "$segundos" env CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION="$BUSQUEDAS" ${SIN_WEB:+CLAUDE_CODE_DISABLE_WEB_FETCH=1} "$N29_CLAUDE" -p \
+        --model "$MODELO" \
+        --restricted \
+        --settings "$CONF/settings.json" \
+        --strict-mcp-config \
+        --agents "$CONF/agentes.json" \
+        --tools "$HERRAMIENTAS" \
+        --permission-mode dontAsk \
+        --permission-prompts none \
+        ${ADD_DIRS[@]+"${ADD_DIRS[@]}"} \
+        --no-session-persistence \
+        --output-format json \
+        --json-schema "$(cat "$CONF/esquema.json")" \
+        --max-budget-usd "$tope" \
+        <"$entrada" >"$salida"
+  ) || echo "llamada $i de $N terminó con código $? (sus respuestas faltarán; la comprobación de después decide)"
+  coste="$(node -e 'try { const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const c = Number(r.total_cost_usd); console.log(r.total_cost_usd !== undefined && Number.isFinite(c) && c >= 0 ? c : ""); } catch { console.log(""); }' "$salida")"
+  printf '%s\t%s\t%s\t%s\n' "$pasada" "$i" "${coste:-sin dato}" "$((SECONDS - t0))" >"$d/gasto-$i.tsv"
+  if [ -n "$guardado" ] && opciones_sesion "$pasada" && glue juicio-valida "${SESION[@]}" --salida "$salida" --lotes "$CONF/lotes.json" --indice "$i"; then
+    printf '%s\t%s\n' "$salida" "$guardado" >"$d/validos-$i.tsv"
+  fi
+  return 0
+}
+# ensayo_llamada <pasada> <i>: --seco, one call rehearsed: its answer is the fixture's (written by juicio-ensayo).
+ensayo_llamada() {
+  local d
+  d="$(dir_sesion "$1")"
+  cp "$d/ensayo-$2.json" "$PRIV/$1.salida-$2.json"
+}
+
+# sesion_llamadas <nombre> <paralelo>: the calls of a prepared session, at most <paralelo> at a time; the facts'
+# calls one after another. Each call's log lines go to diario.log in call order (with 1, as they happen); the
+# answer files, in order, to salidas.txt (an empty line for a call not made). Fails, once every call in flight
+# ended, only if the session could not go on (as before: a call that fails just leaves its answers missing).
+sesion_llamadas() {
+  local pasada="$1" paralelo="$2" d i inicio=$SECONDS codigo=0 hecho=1
+  d="$(dir_sesion "$pasada")"
+  PREVIAS=()
+  if [ "$SECO" = 1 ]; then
+    N="$(cat "$d/n")" || return 1
+    opciones_sesion "$pasada"
+    glue juicio-ensayo "${SESION[@]}" "${FIJOS_SESION[@]}" --salida "$d/ensayo" --llamadas "$N" || return 1
+  else
+    cargar_sesion "$pasada" || return 1
+  fi
+  [ "$pasada" != hechos ] || paralelo=1
+  : >"$d/salidas.txt"
+  TRABAJOS=()
+  MARCAS=()
   i=1
-  while [ "$i" -le "$n" ]; do
-    salida="$PRIV/$pasada.salida-$i.json"
-    segundos=$((LIMITE_CLAUDE - (SECONDS - inicio)))
-    # A facts batch after the first also gets the facts the earlier batches wrote (reuse their keys).
-    entrada="$CONF/prompt-$i.txt"
-    if [ "$pasada" = hechos ] && [ "$i" -gt 1 ]; then
-      entrada="$PRIV/hechos.entrada-$i.txt"
-      { cat "$CONF/prompt-$i.txt"; glue juicio-previos --pasada hechos --salidas ${salidas[@]+"${salidas[@]}"}; } >"$entrada" || return 1
-      cp "$entrada" "$PRIV/hechos.previos-$i.txt"
-    fi
-    # An adjudication batch already answered validly in an earlier round (same prompt) is kept, not asked again:
-    # the second round redoes only the batches that failed, so a party with more batches is not likelier to fail.
-    guardado=""
-    case "$pasada" in
-      adjudicacion-*)
-        # The key: the prompt, the model and the schema; a batch is kept only when its answer is complete (juicio-valida).
-        huella="$( { cat "$entrada" "$CONF/modelo.txt" "$CONF/esquema.json"; } | shasum -a 256 | cut -c1-24)"
-        guardado="$EJ/adjudicado-lotes/${pasada#adjudicacion-}/$huella.json"
-        ;;
-    esac
-    if [ -n "$guardado" ] && [ -f "$guardado" ]; then
-      echo "llamada $i de $n: lote ya respondido bien en una ronda anterior (adjudicado-lotes/${pasada#adjudicacion-}/$huella.json), se reutiliza"
-      cp "$guardado" "$salida"
-    elif grep -q -x -F "prompt-$i.txt" "$CONF/saltar.txt"; then
-      echo "llamada $i de $n: no se envía (prompt demasiado largo)"
-      salida=""
-    elif [ "$segundos" -lt 60 ]; then
-      echo "llamada $i de $n: no se hace, tiempo de la sesión agotado"
-      salida=""
+  while [ "$i" -le "$N" ]; do
+    esperar_hueco "$paralelo"
+    if [ "$paralelo" = 1 ]; then
+      una_llamada "$pasada" "$i" "$inicio" 1 || { codigo=1; break; }
     else
-      echo "llamada $i de $n ($(wc -c <"$entrada" | tr -d ' ') bytes, quedan $segundos s)"
-      t0=$SECONDS
-      (
-        cd "$CONF/vacio" &&
-          con_limite "$segundos" env CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION="$busquedas" ${sin_web:+CLAUDE_CODE_DISABLE_WEB_FETCH=1} "$N29_CLAUDE" -p \
-            --model "$modelo" \
-            --restricted \
-            --settings "$CONF/settings.json" \
-            --strict-mcp-config \
-            --agents "$CONF/agentes.json" \
-            --tools "$herramientas" \
-            --permission-mode dontAsk \
-            --permission-prompts none \
-            ${ADD_DIRS[@]+"${ADD_DIRS[@]}"} \
-            --no-session-persistence \
-            --output-format json \
-            --json-schema "$(cat "$CONF/esquema.json")" \
-            --max-budget-usd "$tope" \
-            <"$entrada" >"$salida"
-      ) || echo "llamada $i de $n terminó con código $? (sus respuestas faltarán; la comprobación de después decide)"
-      coste="$(node -e 'try { const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const c = Number(r.total_cost_usd); console.log(r.total_cost_usd !== undefined && Number.isFinite(c) && c >= 0 ? c : ""); } catch { console.log(""); }' "$salida")"
-      printf '%s\t%s\t%s\t%s\n' "$pasada" "$i" "${coste:-sin dato}" "$((SECONDS - t0))" >>"$PRIV/gasto.nuevo"
-      if [ -n "$guardado" ] && opciones_sesion "$pasada" && glue juicio-valida "${SESION[@]}" --salida "$salida" --lotes "$CONF/lotes.json" --indice "$i"; then
-        printf '%s\t%s\n' "$salida" "$guardado" >>"$PRIV/validos.tsv"
-      fi
+      # The logs of the calls already ended, in order: a call's log waits for every earlier one.
+      while [ "$hecho" -lt "$i" ] && [ -f "$d/fin-$hecho" ]; do cat "$d/llamada-$hecho.log"; hecho=$((hecho + 1)); done
+      una_llamada "$pasada" "$i" "$inicio" "$paralelo" >"$d/llamada-$i.log" 2>&1 || { codigo=1; break; }
     fi
-    salidas+=("$salida")
     i=$((i + 1))
   done
-  verificar_sello "$pasada" || codigo=1
+  esperar_trabajos || codigo=1
+  while [ "$paralelo" -gt 1 ] && [ "$hecho" -lt "$i" ]; do cat "$d/llamada-$hecho.log"; hecho=$((hecho + 1)); done
+  # Cost and batches to keep, in call order, whatever order the calls ended in.
+  : >"$d/gasto.tsv"
+  : >"$d/validos.tsv"
+  for i in $(seq 1 "$N"); do
+    [ ! -f "$d/gasto-$i.tsv" ] || cat "$d/gasto-$i.tsv" >>"$d/gasto.tsv"
+    [ ! -f "$d/validos-$i.tsv" ] || cat "$d/validos-$i.tsv" >>"$d/validos.tsv"
+  done
+  return $codigo
+}
+# una_llamada <pasada> <i> <inicio> <paralelo>: decides call <i> (kept from an earlier round, not sent, out of
+# time, or made) and makes it: in the foreground with <paralelo> 1, otherwise as a background job. Its answer
+# file goes to salidas.txt; with <paralelo> above 1, fin-<i> marks it ended.
+una_llamada() {
+  local pasada="$1" i="$2" inicio="$3" paralelo="$4" d segundos entrada salida guardado huella
+  d="$(dir_sesion "$pasada")"
+  salida="$PRIV/$pasada.salida-$i.json"
+  if [ "$SECO" = 1 ]; then
+    printf '%s\n' "$salida" >>"$d/salidas.txt"
+    if [ "$paralelo" = 1 ]; then ensayo_llamada "$pasada" "$i"; else lanzar "$d/fin-$i" ensayo_llamada "$pasada" "$i"; fi
+    return
+  fi
+  segundos=$((LIMITE_CLAUDE - (SECONDS - inicio)))
+  # A facts batch after the first also gets the facts the earlier batches wrote (reuse their keys).
+  entrada="$CONF/prompt-$i.txt"
+  if [ "$pasada" = hechos ] && [ "$i" -gt 1 ]; then
+    entrada="$PRIV/hechos.entrada-$i.txt"
+    { cat "$CONF/prompt-$i.txt"; glue juicio-previos --pasada hechos --salidas ${PREVIAS[@]+"${PREVIAS[@]}"}; } >"$entrada" || return 1
+    cp "$entrada" "$PRIV/hechos.previos-$i.txt"
+  fi
+  # An adjudication batch already answered validly in an earlier round (same prompt) is kept, not asked again:
+  # the second round redoes only the batches that failed, so a party with more batches is not likelier to fail.
+  guardado=""
+  case "$pasada" in
+    adjudicacion-*)
+      # The key: the prompt, the model and the schema; a batch is kept only when its answer is complete (juicio-valida).
+      huella="$( { cat "$entrada" "$CONF/modelo.txt" "$CONF/esquema.json"; } | shasum -a 256 | cut -c1-24)"
+      guardado="$EJ/adjudicado-lotes/${pasada#adjudicacion-}/$huella.json"
+      ;;
+  esac
+  if [ -n "$guardado" ] && [ -f "$guardado" ]; then
+    echo "llamada $i de $N: lote ya respondido bien en una ronda anterior (adjudicado-lotes/${pasada#adjudicacion-}/$huella.json), se reutiliza"
+    cp "$guardado" "$salida"
+  elif grep -q -x -F "prompt-$i.txt" "$CONF/saltar.txt"; then
+    echo "llamada $i de $N: no se envía (prompt demasiado largo)"
+    salida=""
+  elif [ "$segundos" -lt 60 ]; then
+    echo "llamada $i de $N: no se hace, tiempo de la sesión agotado"
+    salida=""
+  else
+    echo "llamada $i de $N ($(wc -c <"$entrada" | tr -d ' ') bytes, quedan $segundos s)"
+    printf '%s\n' "$salida" >>"$d/salidas.txt"
+    PREVIAS+=("$salida")
+    if [ "$paralelo" = 1 ]; then
+      llamada_claude "$pasada" "$i" "$segundos" "$entrada" "$salida" "$guardado"
+    else
+      lanzar "$d/fin-$i" llamada_claude "$pasada" "$i" "$segundos" "$entrada" "$salida" "$guardado"
+    fi
+    return 0
+  fi
+  printf '%s\n' "$salida" >>"$d/salidas.txt"
+  PREVIAS+=("$salida")
+  [ "$paralelo" = 1 ] || echo 0 >"$d/fin-$i"
+  return 0
+}
+
+# sesion_cerrar <nombre> <codigo>: after the seal was checked (<codigo> 1 if it broke), the script checks and writes
+# the session's answers, keeps the audit copies and removes the configuration. Returns 1 if anything failed.
+sesion_cerrar() {
+  local pasada="$1" codigo="$2" d resto salida guardado i salidas=()
+  d="$(dir_sesion "$pasada")"
+  while IFS= read -r salida; do salidas+=("$salida"); done <"$d/salidas.txt"
+  opciones_sesion "$pasada"
+  if [ "$SECO" = 1 ]; then
+    glue juicio-guardar "${SESION[@]}" --salidas "${salidas[@]}" || echo "la sesión $pasada dejó respuestas que no valen: las comprobaciones siguientes deciden"
+    return "$codigo"
+  fi
+  CONF="$(cat "$d/conf")"
   # What the session's calls reported they cost, kept with the day for information (outside the seals).
-  cat "$PRIV/gasto.nuevo" >>"$EJ/gasto.tsv" && rm -f "$PRIV/gasto.nuevo"
+  cat "$d/gasto.tsv" >>"$EJ/gasto.tsv" || codigo=1
   # The valid adjudication batches, kept for a second round (after the seal: they are the script's own files).
   while IFS="$(printf '\t')" read -r salida guardado; do
     [ -n "$salida" ] || continue
     mkdir -p "$(dirname "$guardado")" && cp "$salida" "$guardado" || codigo=1
-  done <"$PRIV/validos.tsv"
-  # The script, not Claude, checks the answers and writes the pass's own files.
-  opciones_sesion "$pasada"
+  done <"$d/validos.tsv"
   # An answer that is missing or does not match its schema is not written: the gate after the pass (busqueda-completa,
   # clasificacion-completa, hechos-completo, adjudicacion-completa) finds it missing and retries or fails, as before.
   glue juicio-guardar "${SESION[@]}" --salidas "${salidas[@]}" || echo "la sesión $pasada dejó respuestas que no valen: las comprobaciones siguientes deciden"
@@ -778,12 +899,30 @@ claude_pasada() {
   fi
   # Audit copy of what ran, made after the check so the pass cannot have touched it.
   auditar_conf "$pasada" || codigo=1
-  for i in "${salidas[@]}"; do [ -z "$i" ] || [ ! -f "$i" ] || cp "$i" "$EJ/claude/" || codigo=1; done
+  for i in ${salidas[@]+"${salidas[@]}"}; do [ -z "$i" ] || [ ! -f "$i" ] || cp "$i" "$EJ/claude/" || codigo=1; done
   for i in "$PRIV"/hechos.previos-*.txt; do [ ! -f "$i" ] || mv "$i" "$EJ/claude/" || codigo=1; done
   rm -f "$PRIV"/hechos.entrada-*.txt
   borrar_conf
   # Only a broken seal or configuration ends the day here.
   return $codigo
+}
+# soltar_sesion <nombre>: a prepared session that will not run (an earlier one of its group failed): its configuration goes.
+soltar_sesion() {
+  local d
+  d="$(dir_sesion "$1")"
+  [ -f "$d/conf" ] || return 0
+  CONF="$(cat "$d/conf")"
+  [ ! -d "$CONF" ] || borrar_conf
+}
+
+# claude_pasada <nombre>: one live session, its calls PARALELO at a time.
+claude_pasada() {
+  local pasada="$1" codigo=0
+  sesion_preparar "$pasada" || { soltar_sesion "$pasada"; return 1; }
+  sellar "$pasada" || return $?
+  sesion_llamadas "$pasada" "$PARALELO" || codigo=1
+  verificar_sello "$pasada" || codigo=1
+  sesion_cerrar "$pasada" "$codigo"
 }
 
 # The search gate. Exit 3 from the first check means it prepared a retry: one
@@ -807,27 +946,83 @@ paso_busqueda_completa() {
 # ensayar_sesion <nombre> <carpeta…>: in --seco, one session rehearsed. The
 # configuration and the prompts are built and checked as for Claude; the
 # fixture answers in <carpeta…> become the structured output Claude would
-# return (diario.ts juicio-ensayo), and the same check and write as a live run
-# (juicio-guardar) apply, under the same seal.
+# return (diario.ts juicio-ensayo), one call at a time or PARALELO at once like
+# a live run, and the same check and write as a live run (juicio-guardar)
+# apply, under the same seal.
+FIJOS_SESION=()
 ensayar_sesion() {
-  local nombre="$1" f fijos=()
+  local nombre="$1" f
   shift
-  for f in "$@"; do fijos+=(--fijos "$f"); done
-  preparar_conf "$nombre" || return $?
-  (cd "$CONF" && shasum -a 256 -c --status "$PRIV/conf.sha") || return 1
-  local n i salidas=()
-  herramientas_pasada "$nombre" >/dev/null && carpetas_pasada && modelo_pasada >/dev/null || return 1
-  n="$(prompts_pasada)" || return 1
-  auditar_conf "$nombre" || return $?
-  CONF="$CONF" perl -pi -e 's{\Q$ENV{CONF}\E}{<CONF>}g' "$EJ/claude/$nombre".* || return $?
-  borrar_conf
-  opciones_sesion "$nombre"
-  glue juicio-ensayo "${SESION[@]}" "${fijos[@]}" --salida "$PRIV/$nombre.salida" --llamadas "$n" || return 1
-  for i in $(seq 1 "$n"); do salidas+=("$PRIV/$nombre.salida-$i.json"); done
+  FIJOS_SESION=()
+  for f in "$@"; do FIJOS_SESION+=(--fijos "$f"); done
+  sesion_preparar "$nombre" || return $?
+  sesion_llamadas "$nombre" "$PARALELO" || return 1
   sellar "$nombre" || return $?
-  glue juicio-guardar "${SESION[@]}" --salidas "${salidas[@]}" || echo "la sesión $nombre dejó respuestas que no valen: las comprobaciones siguientes deciden"
+  sesion_cerrar "$nombre" 0 || return $?
   verificar_sello "$nombre" || return 1
 }
+
+# sesiones_a_la_vez <carpeta-de-fijos> <comprobar> <nombre…>: classification sessions side by side, PARALELO at a
+# time (one call each, so the calls of a session run one after another). With <comprobar> 1, a batch whose
+# answers are all there and valid is not redone (a resumed day). Every pending session is prepared first, one
+# after another (glue claude writes recortes/<sesión>.json); live, all are then sealed before any call is sent,
+# and all seals are checked before any answer is written, so no session's answers ever change another's seal.
+# --seco seals, writes and checks each one after another, as ensayar_sesion. Each session's log is kept apart
+# and goes to diario.log whole, in order: the same lines as one session after another. A failure stops the
+# group once every session in flight has ended, as it would stop the loop.
+sesiones_a_la_vez() {
+  local fijos="$1" comprobar="$2" nombre codigo=0 d
+  shift 2
+  local nombres=() pendientes=()
+  FIJOS_SESION=(--fijos "$fijos")
+  for nombre in "$@"; do
+    nombres+=("$nombre")
+    if [ "$comprobar" = 1 ] && glue clasificacion-completa --lote "${nombre#clasificacion-}" >/dev/null; then
+      echo "== $nombre: completo" >"$PRIV/log-$nombre.txt"
+      continue
+    fi
+    if [ "$codigo" = 0 ]; then
+      { echo "== $nombre"; sesion_preparar "$nombre"; } >"$PRIV/log-$nombre.txt" 2>&1 || { soltar_sesion "$nombre"; codigo=1; }
+      pendientes+=("$nombre")
+    fi
+    [ "$codigo" = 0 ] || break
+  done
+  if [ "$codigo" = 0 ] && [ "$SECO" = 0 ]; then
+    for nombre in ${pendientes[@]+"${pendientes[@]}"}; do sellar "$nombre" || { codigo=1; break; }; done
+  fi
+  if [ "$codigo" = 0 ]; then
+    TRABAJOS=()
+    MARCAS=()
+    for nombre in ${pendientes[@]+"${pendientes[@]}"}; do
+      esperar_hueco "$PARALELO"
+      lanzar "$(dir_sesion "$nombre")/fin" llamadas_aparte "$nombre"
+    done
+    esperar_trabajos || codigo=1
+  fi
+  if [ "$codigo" = 0 ] && [ "$SECO" = 0 ]; then
+    for nombre in ${pendientes[@]+"${pendientes[@]}"}; do
+      verificar_sello "$nombre" >"$(dir_sesion "$nombre")/sello.log" 2>&1 || echo 1 >"$(dir_sesion "$nombre")/sello-roto"
+    done
+  fi
+  for nombre in "${nombres[@]}"; do
+    d="$(dir_sesion "$nombre")"
+    [ ! -f "$PRIV/log-$nombre.txt" ] || cat "$PRIV/log-$nombre.txt"
+    rm -f "$PRIV/log-$nombre.txt"
+    case " ${pendientes[*]-} " in *" $nombre "*) ;; *) continue ;; esac
+    [ ! -f "$d/llamadas.log" ] || cat "$d/llamadas.log"
+    [ ! -f "$d/sello.log" ] || cat "$d/sello.log"
+    if [ "$codigo" != 0 ]; then
+      soltar_sesion "$nombre"
+    elif [ "$SECO" = 1 ]; then
+      { sellar "$nombre" && sesion_cerrar "$nombre" 0 && verificar_sello "$nombre"; } || codigo=1
+    else
+      sesion_cerrar "$nombre" "$([ -f "$d/sello-roto" ] && echo 1 || echo 0)" || codigo=1
+    fi
+  done
+  return $codigo
+}
+# llamadas_aparte <nombre>: the calls of one session of a group, one after another, its log apart.
+llamadas_aparte() { sesion_llamadas "$1" 1 >"$(dir_sesion "$1")/llamadas.log" 2>&1; }
 
 # LOTES: the classification batches of a round, in order: <nn> or <nnn> (prefix ""), or reintento-<nn> (prefix
 # "reintento-"); any other file in lotes/ named clasificar-*.json stops the stage.
@@ -854,7 +1049,12 @@ lotes_clasificacion() {
 paso_clasificacion() {
   local lote nombre codigo=0
   lotes_clasificacion "" || return 1
+  if [ "$PARALELO" -gt 1 ] && [ ${#LOTES[@]} -gt 0 ]; then
+    # Batches side by side (each one call): a resumed day still skips the complete ones.
+    sesiones_a_la_vez "$FIJOS/juicio" 1 $(printf 'clasificacion-%s ' "${LOTES[@]}") || return $?
+  fi
   for lote in ${LOTES[@]+"${LOTES[@]}"}; do
+    [ "$PARALELO" = 1 ] || break
     nombre="clasificacion-$lote"
     # A resumed day does not redo a batch whose answers are all there and valid.
     if glue clasificacion-completa --lote "${nombre#clasificacion-}" >/dev/null; then echo "== $nombre: completo"; continue; fi
@@ -869,7 +1069,11 @@ paso_clasificacion() {
   : >"$EJ/clasificacion-reintento.iniciado"
   # The retry is batched like the first round (lotes/clasificar-reintento-<nn>.json).
   lotes_clasificacion reintento- || return 1
+  if [ "$PARALELO" -gt 1 ] && [ ${#LOTES[@]} -gt 0 ]; then
+    sesiones_a_la_vez "$FIJOS/juicio-reintento" 0 $(printf 'clasificacion-%s ' "${LOTES[@]}") || return $?
+  fi
   for lote in ${LOTES[@]+"${LOTES[@]}"}; do
+    [ "$PARALELO" = 1 ] || break
     echo "== clasificacion-$lote"
     if [ "$SECO" = 1 ]; then ensayar_sesion "clasificacion-$lote" "$FIJOS/juicio-reintento" || return $?; else claude_pasada "clasificacion-$lote" || return $?; fi
   done
