@@ -1785,19 +1785,29 @@ export const enPeriodo = (valor: unknown, fecha: string) => typeof valor === 'st
 
 /**
  * Hosts the search tool refused that count today: those found today
- * (bloqueos-guia.json, tipo buscador) and those of source tasks blocked up
- * front (descubrir.json). Sorted, without repeats.
+ * (bloqueos-guia.json, tipo buscador), those of source tasks blocked up front
+ * (descubrir.json) and those of equal-search queries blocked by it
+ * (equidad-tareas.json: marked up front, or found today), so a run of the same
+ * date drops the same hosts as the first one. Sorted, without repeats.
  */
 export function hostsBuscadorDelDia(ejecucion: string): string[] {
-  let vetos: VetoGuia[] = [];
-  let tareas: TareaBusqueda[] = [];
-  try {
-    vetos = Object.values((leerJsonSiExiste(join(ejecucion, 'bloqueos-guia.json')) ?? {}) as Record<string, VetoGuia>);
-    tareas = ((leerJsonSiExiste(join(ejecucion, 'descubrir.json')) ?? {}) as Descubrimiento).tareas_busqueda ?? [];
-  } catch {
-    // An unreadable file: the gates of the day already stopped on it.
-  }
-  const hosts = [...vetos.filter((v) => v.tipo === 'buscador').map((v) => v.host), ...tareas.flatMap((t) => (t.bloqueada ? [t.bloqueada.host] : []))];
+  const leer = <T>(archivo: string, vacio: T): T => {
+    try {
+      return (leerJsonSiExiste(join(ejecucion, archivo)) ?? vacio) as T;
+    } catch {
+      // An unreadable file: the gates of the day already stopped on it.
+      return vacio;
+    }
+  };
+  const vetos = Object.values(leer<Record<string, VetoGuia>>('bloqueos-guia.json', {}));
+  const tareas = leer<Partial<Descubrimiento>>('descubrir.json', {}).tareas_busqueda ?? [];
+  const iguales = lista(leer<unknown>('equidad-tareas.json', [])) as TareaEquidad[];
+  const delBuscador = (b: Bloqueada | undefined) => b !== undefined && b.motivo === motivoBuscador(b.host);
+  const hosts = [
+    ...vetos.filter((v) => v.tipo === 'buscador').map((v) => v.host),
+    ...tareas.flatMap((t) => (t.bloqueada ? [t.bloqueada.host] : [])),
+    ...iguales.flatMap((t) => lista(t.consultas).flatMap((c) => (esObjeto(c) && delBuscador(c.bloqueada as Bloqueada | undefined) ? [(c.bloqueada as Bloqueada).host] : []))),
+  ];
   return [...new Set(hosts)].sort(comparar);
 }
 

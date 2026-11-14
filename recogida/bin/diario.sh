@@ -219,6 +219,8 @@ else
   WT="$N29_WORKTREES/29n-diario-$FECHA"
 fi
 LIMITE_CLAUDE="${N29_LIMITE_CLAUDE_S:-10800}"
+# A slot for one more call frees within one session's time (each call is cut at the time its session has left).
+ESPERA_MAXIMA=$((LIMITE_CLAUDE + 600))
 # How many Claude calls (or classification batches) run at the same time; 1 runs them one after another, as before.
 PARALELO="${N29_PARALELO:-4}"
 case "$PARALELO" in '' | *[!0-9]* | 0*) die "N29_PARALELO debe ser un número entero mayor que 0" ;; esac
@@ -258,13 +260,27 @@ mkdir "$BLOQUEO" 2>/dev/null || die "ya hay una ejecución en marcha ($BLOQUEO)"
 barrer_tmp() { find "$N29_CACHE/tmp" -mindepth 1 -maxdepth 1 -name 'tr-*' -exec rm -rf {} + 2>/dev/null || true; }
 barrer_tmp
 limpiar() {
+  local f c
   barrer_tmp
   rmdir "$BLOQUEO" 2>/dev/null || true
   if [ -n "${CONF:-}" ]; then chmod -R u+w "$CONF" 2>/dev/null || true; rm -rf "$CONF"; fi
+  # Every session's configuration (read-only, outside $PRIV), also of sessions prepared side by side.
+  for f in "$PRIV"/sesion-*/conf; do
+    [ -f "$f" ] || continue
+    c="$(cat "$f")"
+    case "$c" in /*/29n-claude.*) [ ! -d "$c" ] || { chmod -R u+w "$c" 2>/dev/null || true; rm -rf "$c"; } ;; esac
+  done
   chmod -R u+w "$PRIV" 2>/dev/null || true
   rm -rf "$PRIV"
 }
 trap limpiar EXIT
+# Stopped from outside: the calls in flight (background jobs, bin/paralelo.sh) end first, then limpiar (EXIT).
+parar() {
+  if declare -F matar_trabajos >/dev/null; then matar_trabajos; fi
+  exit "$1"
+}
+trap 'parar 130' INT
+trap 'parar 143' TERM
 
 # Stages a failed day can be resumed from, and where it resumes:
 # busqueda-completa → busqueda-completa; tareas-clasificar, clasificacion →
@@ -776,6 +792,8 @@ sesion_llamadas() {
   local pasada="$1" paralelo="$2" d i inicio=$SECONDS codigo=0 hecho=1
   d="$(dir_sesion "$pasada")"
   PREVIAS=()
+  # Before anything that can fail: sesion_cerrar reads them whatever happened.
+  : >"$d/salidas.txt" && : >"$d/gasto.tsv" && : >"$d/validos.tsv" || return 1
   if [ "$SECO" = 1 ]; then
     N="$(cat "$d/n")" || return 1
     opciones_sesion "$pasada"
@@ -784,12 +802,11 @@ sesion_llamadas() {
     cargar_sesion "$pasada" || return 1
   fi
   [ "$pasada" != hechos ] || paralelo=1
-  : >"$d/salidas.txt"
   TRABAJOS=()
   MARCAS=()
   i=1
   while [ "$i" -le "$N" ]; do
-    esperar_hueco "$paralelo"
+    esperar_hueco "$paralelo" || { matar_trabajos; codigo=1; break; }
     if [ "$paralelo" = 1 ]; then
       una_llamada "$pasada" "$i" "$inicio" 1 || { codigo=1; break; }
     else
@@ -871,10 +888,11 @@ una_llamada() {
 sesion_cerrar() {
   local pasada="$1" codigo="$2" d resto salida guardado i salidas=()
   d="$(dir_sesion "$pasada")"
+  [ -f "$d/salidas.txt" ] || : >"$d/salidas.txt"
   while IFS= read -r salida; do salidas+=("$salida"); done <"$d/salidas.txt"
   opciones_sesion "$pasada"
   if [ "$SECO" = 1 ]; then
-    glue juicio-guardar "${SESION[@]}" --salidas "${salidas[@]}" || echo "la sesión $pasada dejó respuestas que no valen: las comprobaciones siguientes deciden"
+    glue juicio-guardar "${SESION[@]}" --salidas ${salidas[@]+"${salidas[@]}"} || echo "la sesión $pasada dejó respuestas que no valen: las comprobaciones siguientes deciden"
     return "$codigo"
   fi
   CONF="$(cat "$d/conf")"
@@ -887,7 +905,7 @@ sesion_cerrar() {
   done <"$d/validos.tsv"
   # An answer that is missing or does not match its schema is not written: the gate after the pass (busqueda-completa,
   # clasificacion-completa, hechos-completo, adjudicacion-completa) finds it missing and retries or fails, as before.
-  glue juicio-guardar "${SESION[@]}" --salidas "${salidas[@]}" || echo "la sesión $pasada dejó respuestas que no valen: las comprobaciones siguientes deciden"
+  glue juicio-guardar "${SESION[@]}" --salidas ${salidas[@]+"${salidas[@]}"} || echo "la sesión $pasada dejó respuestas que no valen: las comprobaciones siguientes deciden"
   # Search and classification sessions run before the adjudication: its answers must not exist yet.
   if [ "$pasada" = busqueda ] || [ "$pasada" = busqueda-reintento ] || [ "${pasada#clasificacion-}" != "$pasada" ]; then
     resto="$(cd "$EJ" && find . -maxdepth 1 \( -name adjudicado -o -name 'hechos.json*' \) -print)"
@@ -994,7 +1012,7 @@ sesiones_a_la_vez() {
     TRABAJOS=()
     MARCAS=()
     for nombre in ${pendientes[@]+"${pendientes[@]}"}; do
-      esperar_hueco "$PARALELO"
+      esperar_hueco "$PARALELO" || { matar_trabajos; codigo=1; break; }
       lanzar "$(dir_sesion "$nombre")/fin" llamadas_aparte "$nombre"
     done
     esperar_trabajos || codigo=1

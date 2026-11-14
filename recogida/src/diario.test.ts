@@ -1,4 +1,5 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { idDocumento, urlCanonica, type PartyId } from './cache.ts';
@@ -45,6 +46,7 @@ import {
   RESULTADOS_SATURACION,
   marcarBloqueadas,
   marcarBloqueadasBuscador,
+  hostsBuscadorDelDia,
   textoBuscador,
   sondear,
   urlsPermitidas,
@@ -1383,6 +1385,31 @@ describe('faltasBusqueda', () => {
     expect(parafrasis.buscadorIguales).toEqual([]);
     expect(parafrasis.faltas).toEqual(PARTIDOS.map((p) => `equidad/criticos.${p}.json: incompleta (consulta 2 «${p} criticos b»: error)`));
     expect(parafrasis.reintentables.iguales.map((t) => t.salida)).toEqual(PARTIDOS.map((p) => `equidad/criticos.${p}.json`));
+  });
+});
+
+describe('hostsBuscadorDelDia', () => {
+  it('drops on a rerun of the same date the hosts the first run dropped, equal-search queries included', () => {
+    const ej = mkdtempSync(join(tmpdir(), 'n29-hosts-buscador-'));
+    try {
+      expect(hostsBuscadorDelDia(ej)).toEqual([]);
+      const buscador = (host: string) => ({ host, estado_http: null, fecha: FECHA, motivo: `el buscador de Claude no puede acceder a ${host}` });
+      // equidad-tareas.json as busqueda-completa left it (a query refused for the four parties), or as sondear marked it.
+      writeFileSync(
+        join(ej, 'equidad-tareas.json'),
+        JSON.stringify([
+          { tipo: 'criticos', partido: 'pp', consultas: [{ texto: 'a', motor: 'WebSearch', dominios: ['b.es'], bloqueada: buscador('b.es') }, { texto: 'c', motor: 'WebSearch', dominios: ['h.es'], bloqueada: { host: 'h.es', estado_http: 403, fecha: FECHA, motivo: 'HTTP 403' } }] },
+        ]),
+      );
+      writeFileSync(join(ej, 'descubrir.json'), JSON.stringify({ tareas_busqueda: [{ emisor: 'r', hosts: ['r.es'], bloqueada: buscador('r.es') }, { emisor: 'm', hosts: ['m.es'] }] }));
+      writeFileSync(join(ej, 'bloqueos-guia.json'), JSON.stringify({ 'buscador:g.es': { tipo: 'buscador', host: 'g.es' }, 'x.es': { tipo: 'antibots', host: 'x.es' } }));
+      // An HTTP block of the probe is not the search tool's: it already counts through its own query.
+      expect(hostsBuscadorDelDia(ej)).toEqual(['b.es', 'g.es', 'r.es']);
+      writeFileSync(join(ej, 'equidad-tareas.json'), '{ no es JSON');
+      expect(hostsBuscadorDelDia(ej)).toEqual(['g.es', 'r.es']);
+    } finally {
+      rmSync(ej, { recursive: true, force: true });
+    }
   });
 });
 
