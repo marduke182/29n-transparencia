@@ -7,7 +7,8 @@
  *   promoted from en_espera today) gets the run date.
  * - A published item the snapshot already published keeps the snapshot's
  *   date, whatever the run's copy says; without one in the snapshot, it has none.
- * - A held item (en_espera) has none.
+ * - A held item (en_espera) has none, nor does an item without a string ref
+ *   (reported apart: it cannot be matched against the snapshot).
  *
  * `añadido` goes right after `ref`. Deterministic and idempotent: the date is an argument.
  */
@@ -48,21 +49,40 @@ function conAnadido(item: Objeto, anadido: string | undefined): Objeto {
   return salida;
 }
 
-/** Stamps `añadido` on every party's items (see above). Mutates `fichas`; returns the items dated today. */
-export function sellarAnadido(fichas: Record<PartyId, FichaMinima>, antes: Partial<Record<PartyId, unknown>>, fecha: string): { partido: PartyId; ref: string }[] {
-  const sellados: { partido: PartyId; ref: string }[] = [];
+/** An item without a string ref, by party and section index (never dated: there is nothing to keep the date by). */
+export interface SinRef {
+  partido: PartyId;
+  seccion: number;
+  indice: number;
+}
+
+/**
+ * Stamps `añadido` on every party's items (see above). Mutates `fichas`; returns the items dated today
+ * and the published items without a string ref, left without `añadido`.
+ */
+export function sellarAnadido(
+  fichas: Record<PartyId, FichaMinima>,
+  antes: Partial<Record<PartyId, unknown>>,
+  fecha: string,
+): { anadidos: { partido: PartyId; ref: string }[]; sinRef: SinRef[] } {
+  const anadidos: { partido: PartyId; ref: string }[] = [];
+  const sinRef: SinRef[] = [];
   for (const partido of PARTY_IDS) {
     const ficha = fichas[partido];
     const publicados = publicadosEn(antes[partido]);
-    for (const seccion of ficha.secciones) {
-      seccion.items = seccion.items.map((item) => {
-        const ref = String(item.ref);
+    ficha.secciones.forEach((seccion, s) => {
+      seccion.items = seccion.items.map((item, indice) => {
+        const ref = item.ref;
+        if (typeof ref !== 'string') {
+          sinRef.push({ partido, seccion: s, indice });
+          return conAnadido(item, undefined);
+        }
         if (publicados.has(ref)) return conAnadido(item, publicados.get(ref));
-        sellados.push({ partido, ref });
+        anadidos.push({ partido, ref });
         return conAnadido(item, fecha);
       });
-    }
+    });
     if (ficha.en_espera) ficha.en_espera = ficha.en_espera.map((item) => conAnadido(item, undefined));
   }
-  return sellados;
+  return { anadidos, sinRef };
 }

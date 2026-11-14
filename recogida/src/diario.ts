@@ -2225,7 +2225,7 @@ async function main(args: string[]): Promise<number> {
       const perfilesAntes = Object.fromEntries(PARTY_IDS.map((p) => [p, JSON.stringify(leerJsonSiExiste(join(ejecucion, 'antes', 'perfiles', `${p}.json`)))]));
       const perfilesSinCambios = Object.fromEntries(PARTY_IDS.map((p) => [p, JSON.stringify(perfiles[p])]));
       const { promovidos, n } = promover(actuales);
-      const anadidos = sellarAnadido(actuales, antesFichas, fecha);
+      const { anadidos, sinRef } = sellarAnadido(actuales, antesFichas, fecha);
       const corte = igualarCorte(actuales, antes, fecha, perfiles, perfilesAntes);
       for (const p of PARTY_IDS) if (JSON.stringify(actuales[p]) !== sinCambios[p]) escribirJson(join(datos, 'partidos', `${p}.json`), actuales[p]);
       for (const p of PARTY_IDS) if (perfiles[p] && JSON.stringify(perfiles[p]) !== perfilesSinCambios[p]) escribirJson(join(datos, 'perfiles', `${p}.json`), perfiles[p]);
@@ -2233,7 +2233,7 @@ async function main(args: string[]): Promise<number> {
       const equidad = leerEquidad(ejecucion, fecha);
       const nuevas = entradasDelDia({ fecha, desde: descubierto()?.desde ?? fecha, registro: reg.busquedas, equidad, fichas: actuales, motivos: motivosDescarte(ejecucion) });
       if (nuevas.length) escribirJson(join(datos, 'busquedas.json'), { ...reg, busquedas: [...reg.busquedas, ...nuevas] });
-      escribirJson(join(ejecucion, 'ajustar.json'), { fecha, n, promovidos, anadidos, corte, busquedas: nuevas.map((b) => b.id) });
+      escribirJson(join(ejecucion, 'ajustar.json'), { fecha, n, promovidos, anadidos, sinRef, corte, busquedas: nuevas.map((b) => b.id) });
       return 0;
     }
     case 'claude': {

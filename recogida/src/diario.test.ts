@@ -658,7 +658,7 @@ describe('ajustar', () => {
     const fichas = Object.fromEntries(PARTIDOS.map((p) => [p, conFecha(ficha(['critico'], [['12', 'critico']]))])) as never;
     const antes = Object.fromEntries(PARTIDOS.map((p) => [p, JSON.stringify((antesFichas as Record<string, object>)[p])])) as never;
     promover(fichas);
-    expect(sellarAnadido(fichas, antesFichas, FECHA)).toEqual(PARTIDOS.map((partido) => ({ partido, ref: '12' })));
+    expect(sellarAnadido(fichas, antesFichas, FECHA)).toEqual({ anadidos: PARTIDOS.map((partido) => ({ partido, ref: '12' })), sinRef: [] });
     for (const p of PARTIDOS) {
       const f = (fichas as Record<string, ReturnType<typeof ficha>>)[p]!;
       expect(f.secciones[0]!.items).toEqual([{ ref: 'N1', añadido: '2026-11-09', postura: 'critico' }, { ref: '12', añadido: FECHA, postura: 'critico' }]);
