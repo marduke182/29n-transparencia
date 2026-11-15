@@ -3,6 +3,7 @@ import type { Alias, Emisor, TareaBusqueda } from './descubrir.ts';
 import type { TareaClasificar, TareaEquidad } from './diario.ts';
 import {
   MAX_DOCUMENTO,
+  MAX_PROMPT,
   bloqueDocumento,
   busquedasDelPartido,
   eventoDe,
@@ -195,6 +196,24 @@ describe('lotes de los juicios', () => {
     // Batches are not cut at section boundaries: documents of several sections share one.
     expect(pequena.lotes[0]!.secciones!.length).toBeGreaterThan(1);
     expect(Math.max(...grande.lotes.map((l) => l.caracteres))).toBeLessThanOrEqual(480_000);
+  });
+
+  it('never builds an adjudication prompt over MAX_PROMPT: the fixed context counts when it would push a batch over the cap', () => {
+    // As on 14 Nov: about 200 000 characters of fixed context (facts, sheet) and 250 000 of documents, plus the full
+    // items of the sections the batch touches, went past 480 000 because only the documents were counted.
+    const docs: MaterialAdjudicacion['documentos'] = Array.from({ length: 12 }, (_, n) => ({ id: `t${String(n).padStart(2, '0')}`, meta: { url: `https://medio.es/t${n}` }, texto: 'v'.repeat(40_000), clasificacion: { relevante: true, seccion: 'temas' }, resultados: [] }));
+    const fichaTemas = { ...FICHA, secciones: [...FICHA.secciones, { id: 'temas', items: Array.from({ length: 200 }, (_, n) => ({ ref: `x${n}`, texto: 'Texto largo de un elemento. '.repeat(10), estado: 'PARCIAL', fuentes: [{ url: `https://medio.es/x${n}` }] })) }] };
+    const hechos = { hechos: Array.from({ length: 400 }, (_, n) => ({ id: `hecho-${n}`, texto: 'Un hecho compartido con su contexto. '.repeat(12) })) };
+    const r = promptsAdjudicacion('BASE', { ...material(docs), ficha: fichaTemas, hechos });
+    expect(r.lotes[0]!.comun!).toBeGreaterThan(150_000);
+    expect(Math.max(...r.prompts.map((p) => p.length))).toBeLessThanOrEqual(MAX_PROMPT);
+    for (const [n, lote] of r.lotes.entries()) expect(lote.caracteres).toBe(r.prompts[n]!.length);
+    // Every document still in exactly one batch, whole.
+    expect(r.lotes.flatMap((l) => l.documentos).sort()).toEqual(docs.map((d) => d.id));
+    expect(r.prompts.join('').split('v'.repeat(40_000)).length - 1).toBe(12);
+    // Without the cap's pressure the batches are the same as before: room for documents decides.
+    const ligera = promptsAdjudicacion('BASE', material(docs));
+    expect(ligera.lotes.map((l) => l.documentos.length)).toEqual([6, 6]);
   });
 
   it('starts every adjudication batch with the same context, the whole sheet in one line per item included', () => {

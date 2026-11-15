@@ -39,8 +39,9 @@ export const MAX_TAREAS_CLASIFICACION = 20;
 export const OBJETIVO_JUICIO = 400_000;
 /**
  * Characters of documents in one adjudication batch at most, the same for the
- * four parties: how many batches a party gets depends on its documents only,
- * never on the size of its sheet or perfil (the fixed context comes on top).
+ * four parties: how many batches a party gets depends on its documents, not on
+ * the size of its sheet or perfil (the fixed context comes on top), except
+ * where the whole prompt would pass MAX_PROMPT: then the batch closes earlier.
  */
 export const ESPACIO_DOCUMENTOS_ADJUDICACION = 250_000;
 /** Characters of any prompt at most: a larger one is not sent (the call is skipped and the gate decides). */
@@ -285,28 +286,37 @@ export interface Pieza {
 /**
  * Batches of pieces: in order, a new batch when adding the next group would
  * pass `objetivo` with the fixed context the batch then needs (`fijo`, from the
- * sections it touches). A group goes whole into one batch; only a group that
- * alone does not fit is split, piece by piece. Deterministic.
+ * sections it touches), or, with `tope`, when the whole prompt (its own fixed
+ * context `tope.fijo`, an upper bound of what promptLote adds, and the pieces)
+ * would pass `tope.max`. A group goes whole into one batch; only a group that
+ * alone does not fit is split, piece by piece. A piece that does not fit even
+ * alone still gets a batch of its own (as a longer document goes alone in the
+ * other passes): diario.ts then lists its prompt as too long and it is not sent.
+ * Deterministic.
  */
-export function lotesDePiezas(piezas: readonly Pieza[], fijo: (secciones: ReadonlySet<string>) => number, objetivo: number): Pieza[][] {
+export function lotesDePiezas(piezas: readonly Pieza[], fijo: (secciones: ReadonlySet<string>) => number, objetivo: number, tope?: { fijo: (secciones: ReadonlySet<string>) => number; max: number }): Pieza[][] {
   const grupos: Pieza[][] = [];
   for (const p of piezas) {
     const ultimo = grupos.at(-1);
     if (ultimo && ultimo[0]!.grupo === p.grupo) ultimo.push(p);
     else grupos.push([p]);
   }
-  const coste = (lote: readonly Pieza[]) => fijo(new Set(lote.flatMap((p) => p.secciones))) + lote.reduce((n, p) => n + p.bloque.length + 2, 0);
+  const piezasDe = (lote: readonly Pieza[]) => lote.reduce((n, p) => n + p.bloque.length + 2, 0);
+  const cabe = (lote: readonly Pieza[]) => {
+    const secciones = new Set(lote.flatMap((p) => p.secciones));
+    return fijo(secciones) + piezasDe(lote) <= objetivo && (!tope || tope.fijo(secciones) + piezasDe(lote) <= tope.max);
+  };
   const lotes: Pieza[][] = [];
   let actual: Pieza[] = [];
   const meter = (grupo: Pieza[]) => {
-    if (actual.length && coste([...actual, ...grupo]) > objetivo) {
+    if (actual.length && !cabe([...actual, ...grupo])) {
       lotes.push(actual);
       actual = [];
     }
     actual.push(...grupo);
   };
   for (const grupo of grupos) {
-    if (coste(grupo) <= objetivo) meter(grupo);
+    if (cabe(grupo)) meter(grupo);
     else for (const pieza of grupo) meter([pieza]);
   }
   if (actual.length) lotes.push(actual);
@@ -469,7 +479,16 @@ export function promptsAdjudicacion(base: string, m: MaterialAdjudicacion, objet
     // ESPACIO_DOCUMENTOS_ADJUDICACION characters of documents for every party, whatever its fixed context.
     .sort((a, b) => comparar(a.orden, b.orden) || comparar(a.id, b.id))
     .map(({ orden: _orden, ...pieza }) => pieza);
-  const lotes = lotesDePiezas(piezas, () => 0, objetivo);
+  // The room for documents is the target; the whole prompt (fixed context of the sections the batch touches included)
+  // is the hard cap, so a party with a large fixed context gets a batch more instead of a prompt that is not sent.
+  const largoFijo = new Map<string, number>();
+  const fijoPrompt = (secciones: ReadonlySet<string>) => {
+    const clave = [...secciones].sort(comparar).join(',');
+    let n = largoFijo.get(clave);
+    if (n === undefined) largoFijo.set(clave, (n = base.length + AVISO_DATOS.length + fijoDe(secciones).length + 8));
+    return n;
+  };
+  const lotes = lotesDePiezas(piezas, () => 0, objetivo, { fijo: fijoPrompt, max: MAX_PROMPT });
   const grupos = lotes.length ? lotes : [[]];
   const prompts = grupos.map((lote) => promptLote(base, fijoDe(new Set(lote.flatMap((p) => p.secciones))), lote.map((p) => p.bloque)));
   return {
