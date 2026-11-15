@@ -2356,20 +2356,19 @@ async function main(args: string[]): Promise<number> {
       }
       // Facts and adjudication: every batch must be valid, or nothing is written (the gate then retries or fails).
       const destino = tipo === 'hechos' ? 'hechos.json' : `adjudicado/${partido}.json`;
-      if (errores.length || valores.some((v) => !v)) {
-        escribir(`${destino}.error.txt`, `${errores.join('\n')}\n`);
+      // An error leaves only the .error.txt: no earlier answer stays next to it to be taken for this one.
+      const fallar = (texto: string) => {
+        rmSync(join(ejecucion, destino), { force: true });
+        escribir(`${destino}.error.txt`, texto);
         return 1;
-      }
+      };
+      if (errores.length || valores.some((v) => !v)) return fallar(`${errores.join('\n')}\n`);
       const validos = valores as Objeto[];
-      if (tipo === 'adjudicacion' && validos.some((v) => v.partido !== partido)) {
-        escribir(`${destino}.error.txt`, `una respuesta es de otro partido que ${partido}\n`);
-        return 1;
-      }
+      if (tipo === 'adjudicacion' && validos.some((v) => v.partido !== partido)) return fallar(`una respuesta es de otro partido que ${partido}\n`);
       const { valor, conflictos } = unirRespuestas(tipo, validos);
       if (conflictos.length) {
         for (const c of conflictos) process.stdout.write(`no vale: ${c}\n`);
-        escribir(`${destino}.error.txt`, `${conflictos.join('\n')}\n`);
-        return 1;
+        return fallar(`${conflictos.join('\n')}\n`);
       }
       escribir(destino, `${JSON.stringify(valor, null, 2)}\n`);
       return 0;

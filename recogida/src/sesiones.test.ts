@@ -31,7 +31,7 @@ function funcion(nombre: string): string {
   return lineas.slice(inicio, fin + 1).join('\n');
 }
 const FUNCIONES = [
-  'con_limite', 'real', 'dentro', 'comprobar_separadas', 'rutas_sesion', 'sha256_lote', 'huellas_cache', 'huellas_ejecucion', 'huellas_protegidas', 'sellar', 'verificar_sello', 'opciones_sesion',
+  'con_limite', 'real', 'dentro', 'comprobar_separadas', 'rutas_sesion', 'sha256_lote', 'huellas_cache', 'huellas_ejecucion', 'huellas_protegidas', 'sellar', 'verificar_sello', 'sello_roto', 'opciones_sesion',
   'dir_sesion', 'preparar_conf', 'borrar_conf', 'auditar_conf', 'herramientas_pasada', 'modelo_pasada', 'carpetas_pasada', 'prompts_pasada',
   'sesion_preparar', 'cargar_sesion', 'llamada_claude', 'ensayo_llamada', 'sesion_llamadas', 'trabajos_perdidos', 'una_llamada', 'sesion_cerrar', 'soltar_sesion',
   'claude_pasada', 'sesiones_a_la_vez', 'llamadas_aparte', 'limpiar', 'parar', 'apartar_adjudicacion', 'sesion_juicio', 'paso_adjudicacion',
@@ -223,6 +223,59 @@ describe('sesiones_a_la_vez: the shared check after the calls (live, stand-in cl
     expect(r.eventos.filter((e) => e.startsWith('guardar'))).toEqual([]);
     expect(existsSync(join(r.raiz, 'ej', 'clasificacion'))).toBe(false);
     expect(sobrantes(r.raiz)).toEqual([]);
+  }, 120_000);
+
+  it('one broken seal in the group: no session of it writes anything, and the run remembers it', () => {
+    // Only batch 02's check fails (as if its own files changed): 01 and 03, whose seals hold, write nothing either.
+    const r = sesiones(
+      `eval "$(declare -f verificar_real | sed '1s/^verificar_real/verificar_bueno/')"
+verificar_real() { if [ "$1" = clasificacion-02 ]; then echo "archivos protegidos cambiados durante la pasada de Claude:"; sello_roto; return 1; fi; verificar_bueno "$@"; }
+${GRUPO}
+[ -e "$PRIV/sello-roto" ] && echo "marca de sello roto"`,
+      { PARALELO: '3', NPROMPTS: '1' },
+    );
+    expect(r.salida, r.error).toContain('RC=1');
+    expect(r.salida).toContain('marca de sello roto');
+    expect(r.eventos.filter((e) => e.startsWith('verificar'))).toEqual(['verificar clasificacion-01', 'verificar clasificacion-02', 'verificar clasificacion-03']);
+    expect(r.eventos.filter((e) => e.startsWith('guardar'))).toEqual([]);
+    for (const n of ['01', '02', '03']) expect(r.salida).toContain(`la sesión clasificacion-${n} no escribe respuestas: su sello se rompió`);
+    expect(existsSync(join(r.raiz, 'ej', 'clasificacion'))).toBe(false);
+    expect(sobrantes(r.raiz)).toEqual([]);
+  }, 120_000);
+
+  it('fail-closed: a check that leaves no sello-ok counts as broken, even without any sello-roto', () => {
+    // Every check passes, but its marker cannot be written (a folder in its place): nothing is written, the group fails.
+    const r = sesiones(`sellar() { echo "sellar $1" >>"$EVENTOS"; sellar_real "$@" && mkdir "$(dir_sesion "$1")/sello-ok"; }
+${GRUPO}`, { PARALELO: '3', NPROMPTS: '1' });
+    expect(r.salida, r.error).toContain('RC=1');
+    expect(r.eventos.filter((e) => e.startsWith('guardar'))).toEqual([]);
+  }, 120_000);
+
+  it('a group with nothing pending hashes nothing', () => {
+    const r = sesiones(
+      `mkdir -p "$EJ/clasificacion"; glue() { case "$1" in clasificacion-completa) return 0 ;; *) return 1 ;; esac; }
+sesiones_a_la_vez /x 1 clasificacion-01 clasificacion-02 && echo "RC=0" || echo "RC=$?"`,
+      { PARALELO: '3', CONTAR_HUELLAS: '1' },
+    );
+    expect(r.salida, r.error).toContain('RC=0');
+    expect(r.salida).toContain('== clasificacion-01: completo');
+    expect(r.eventos).toEqual([]);
+  }, 60_000);
+
+  it('a group job starts with an empty pool: stopping it never touches its sibling jobs', () => {
+    const r = sesiones(`TRABAJOS=(); MARCAS=()
+lanzar "$R/fin-hermano" sleep 5
+sesion_preparar adjudicacion-pp >/dev/null
+sellar adjudicacion-pp
+lanzar "$R/fin-grupo" llamadas_aparte adjudicacion-pp 2
+for n in $(seq 1 100); do [ "$(grep -c '^inicio' "$EVENTOS")" -lt 2 ] || break; sleep 0.2; done
+# Only the group job is stopped, as matar_trabajos would stop it.
+matar_arbol "\${TRABAJOS[1]}"
+esperar_trabajos || true
+echo "hermano $(cat "$R/fin-hermano" 2>/dev/null || echo sin-marca)"
+soltar_sesion adjudicacion-pp`, { NPROMPTS: '4', ESPERA_FIJA: '30' });
+    expect(r.salida, r.error).toContain('hermano 0');
+    expect(r.eventos.filter((e) => e.startsWith('fin'))).toEqual([]);
   }, 120_000);
 
   it('refuses to check a seal against the cache hash it was sealed with', () => {

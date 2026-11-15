@@ -25,7 +25,7 @@ function funcion(nombre: string): string {
   const fin = lineas.findIndex((l, i) => i > inicio && l === '}');
   return lineas.slice(inicio, fin + 1).join('\n');
 }
-const FUNCIONES = ['rutas_sesion', 'sha256_lote', 'huellas_cache', 'huellas_ejecucion', 'huellas_protegidas', 'dir_sesion', 'sellar', 'verificar_sello'];
+const FUNCIONES = ['rutas_sesion', 'sha256_lote', 'huellas_cache', 'huellas_ejecucion', 'huellas_protegidas', 'dir_sesion', 'sellar', 'verificar_sello', 'sello_roto'];
 
 // The seal as it was before: one shasum per file, the cache hashed again for every session.
 const ANTIGUO = `
@@ -151,5 +151,24 @@ verificar_sello clasificacion-01 "$PRIV/huellas-cache.txt" || echo rechazado
       expect(r.salida).toContain(`detectado-solo ${s}`);
     }
     expect(r.salida).toContain('la huella de la caché del sello no vale para comprobarlo\nrechazado');
+  });
+
+  it('huellas_cache fails when a document cannot be read, with or without pipefail, also inside an if; a broken check is remembered', () => {
+    const r = escena(`
+chmod 000 "$N29_CACHE/docs/a.txt"
+if huellas_cache >/dev/null 2>&1; then echo "con pipefail: 0"; else echo "con pipefail: fallo"; fi
+set +o pipefail
+if huellas_cache >/dev/null 2>&1; then echo "sin pipefail: 0"; else echo "sin pipefail: fallo"; fi
+set -o pipefail
+chmod 644 "$N29_CACHE/docs/a.txt"
+huellas_cache >/dev/null && echo "legible: 0"
+[ ! -e "$PRIV/sello-roto" ] && echo "sin marca"
+sellar clasificacion-01
+printf 'cambiado\\n' >"$N29_CACHE/docs/a.txt"
+verificar_sello clasificacion-01 >/dev/null || echo detectado
+[ -e "$PRIV/sello-roto" ] && echo "marca de sello roto"
+`);
+    expect(r.codigo, r.error).toBe(0);
+    expect(r.salida.trim().split('\n')).toEqual(['con pipefail: fallo', 'sin pipefail: fallo', 'legible: 0', 'sin marca', 'detectado', 'marca de sello roto']);
   });
 });

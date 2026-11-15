@@ -306,9 +306,11 @@ sha256_lote() {
   while IFS= read -r f; do printf '%s\0' "$base/$f"; done | xargs -r -0 shasum -a 256
 }
 # huellas_cache: sha256 of every cached document and of bloqueados.json.
+# Fails when any part of it fails (a document that cannot be read or listed), whether or not pipefail is on.
 huellas_cache() {
   if [ -d "$N29_CACHE/docs" ]; then
-    (cd "$N29_CACHE" && find docs -type f -print) | LC_ALL=C sort | sha256_lote "$N29_CACHE"
+    (cd "$N29_CACHE" && find docs -type f -print) | LC_ALL=C sort | sha256_lote "$N29_CACHE" || return 1
+    case " ${PIPESTATUS[*]} " in *" 0 0 0 "*) ;; *) return 1 ;; esac
   fi
   if [ -f "$N29_CACHE/bloqueados.json" ]; then shasum -a 256 "$N29_CACHE/bloqueados.json"; fi
 }
@@ -430,8 +432,9 @@ say() { printf '%s\n' "$*" | tee -a "$LOG"; }
 fallo() {
   local sello=""
   trap - ERR
-  # A resumable failure is sealed, unless a search retry already started or its gaps are definitive.
-  if [ "$SECO" = 0 ] && punto_de_reanudacion "$1" >/dev/null &&
+  # A resumable failure is sealed, unless a search retry already started or its gaps are definitive, or a seal of
+  # this run broke (the folder may hold what a session left: the day is repeated, never resumed from it).
+  if [ "$SECO" = 0 ] && [ ! -e "$PRIV/sello-roto" ] && punto_de_reanudacion "$1" >/dev/null &&
     { [ "$1" != busqueda-completa ] || { [ ! -e "$EJ/busqueda-reintento.iniciado" ] && [ ! -e "$EJ/busqueda-definitivas.txt" ]; }; }; then
     sello="$(sellar_para_reanudar)" || sello=""
   fi
@@ -441,6 +444,9 @@ fallo() {
     if [ "$SECO" = 0 ]; then
       printf -- '- Sin commit, push ni PR. El worktree, si se creó, queda en `%s` (rama `%s`) para revisarlo.\n' "$WT" "$RAMA"
       printf -- '- Para repetir el día, ver «Recuperar un día» en recogida/README.md.\n'
+      if [ -e "$PRIV/sello-roto" ]; then
+        printf -- '- Un sello se rompió durante una sesión de Claude: no hay sello para reanudar; el día se repite entero («Recuperar un día»).\n'
+      fi
       if [ -n "$sello" ]; then
         printf -- '- Sello de la carpeta de la ejecución, la caché y bloqueados.json: `%s`. Para reanudar desde aquí tras revisarla: `bin/diario.sh --fecha %s --reanudar %s` (ver «Reanudar un día» en recogida/README.md).\n' "$sello" "$FECHA" "$sello"
       fi
@@ -550,13 +556,16 @@ verificar_sello() {
   local d
   d="$(dir_sesion "$1")"
   case "${2:-}" in */huellas-cache.txt) echo "la huella de la caché del sello no vale para comprobarlo"; return 1 ;; esac
-  huellas_protegidas "$1" "${2:-}" >"$d/sello.ahora.txt"
-  if ! cmp -s "$d/sello.txt" "$d/sello.ahora.txt"; then
+  if ! huellas_protegidas "$1" "${2:-}" >"$d/sello.ahora.txt" || ! cmp -s "$d/sello.txt" "$d/sello.ahora.txt"; then
     echo "archivos protegidos cambiados durante la pasada de Claude:"
     diff "$d/sello.txt" "$d/sello.ahora.txt" || true
+    sello_roto
     return 1
   fi
 }
+# sello_roto: a seal of this run broke. Remembered outside the run folder: the failure then writes no reanudar.sello,
+# which would take whatever the session left as the state to resume from.
+sello_roto() { : >"$PRIV/sello-roto"; }
 
 # ------------------------------------------------------------------ stages
 
@@ -1032,7 +1041,7 @@ ensayar_sesion() {
 # another (SUFIJO_GRUPO, when set, follows each "== <sesión>" header). A failure stops the group once every
 # session in flight has ended, as it would stop the loop.
 sesiones_a_la_vez() {
-  local fijos="$1" comprobar="$2" nombre codigo=0 d k=1
+  local fijos="$1" comprobar="$2" nombre codigo=0 d k=1 roto=0
   shift 2
   local nombres=() pendientes=()
   FIJOS_SESION=(--fijos "$fijos")
@@ -1048,7 +1057,8 @@ sesiones_a_la_vez() {
     fi
     [ "$codigo" = 0 ] || break
   done
-  if [ "$codigo" = 0 ] && [ "$SECO" = 0 ]; then
+  if [ "$codigo" = 0 ] && [ "$SECO" = 0 ] && [ ${#pendientes[@]} -gt 0 ]; then
+    for nombre in "${pendientes[@]}"; do rm -f "$(dir_sesion "$nombre")/sello-ok"; done
     # The cache is the same for every session sealed here (nothing runs between the seals): hash it once.
     huellas_cache >"$PRIV/huellas-cache.txt" || codigo=1
     for nombre in ${pendientes[@]+"${pendientes[@]}"}; do
@@ -1069,20 +1079,20 @@ sesiones_a_la_vez() {
     done
     esperar_trabajos || codigo=1
   fi
-  if [ "$codigo" = 0 ] && [ "$SECO" = 0 ]; then
+  if [ "$codigo" = 0 ] && [ "$SECO" = 0 ] && [ ${#pendientes[@]} -gt 0 ]; then
     # Every session of the group has ended: the cache is hashed once more, now, for every check (never the seal's
-    # huellas-cache.txt, removed above). If it cannot be hashed, every seal counts as broken.
+    # huellas-cache.txt, removed above). Fail-closed: only a check that passed leaves sello-ok.
     if huellas_cache >"$PRIV/huellas-cache.ahora.txt"; then
-      for nombre in ${pendientes[@]+"${pendientes[@]}"}; do
-        verificar_sello "$nombre" "$PRIV/huellas-cache.ahora.txt" >"$(dir_sesion "$nombre")/sello.log" 2>&1 || echo 1 >"$(dir_sesion "$nombre")/sello-roto"
+      for nombre in "${pendientes[@]}"; do
+        d="$(dir_sesion "$nombre")"
+        if verificar_sello "$nombre" "$PRIV/huellas-cache.ahora.txt" >"$d/sello.log" 2>&1; then : >"$d/sello-ok"; fi
       done
     else
-      for nombre in ${pendientes[@]+"${pendientes[@]}"}; do
-        echo "no se pudo calcular la huella de la caché tras las llamadas" >"$(dir_sesion "$nombre")/sello.log"
-        echo 1 >"$(dir_sesion "$nombre")/sello-roto"
-      done
+      sello_roto
+      for nombre in "${pendientes[@]}"; do echo "no se pudo calcular la huella de la caché tras las llamadas" >"$(dir_sesion "$nombre")/sello.log"; done
     fi
     rm -f "$PRIV/huellas-cache.ahora.txt"
+    for nombre in "${pendientes[@]}"; do [ -f "$(dir_sesion "$nombre")/sello-ok" ] || roto=1; done
   fi
   for nombre in "${nombres[@]}"; do
     d="$(dir_sesion "$nombre")"
@@ -1095,16 +1105,23 @@ sesiones_a_la_vez() {
       soltar_sesion "$nombre"
     elif [ "$SECO" = 1 ]; then
       { sellar "$nombre" && sesion_cerrar "$nombre" 0 && verificar_sello "$nombre"; } || codigo=1
+    elif [ "$roto" = 1 ]; then
+      # One broken seal in the group: no session of it writes anything (each keeps only its audit copies).
+      sesion_cerrar "$nombre" 2 || true
     else
-      sesion_cerrar "$nombre" "$([ -f "$d/sello-roto" ] && echo 2 || echo 0)" || codigo=1
+      sesion_cerrar "$nombre" "$([ -f "$d/sello-ok" ] && echo 0 || echo 2)" || codigo=1
     fi
   done
+  [ "$roto" = 0 ] || codigo=1
   return $codigo
 }
 # llamadas_aparte <nombre> [paralelo]: the calls of one session of a group, [paralelo] (default 1) at a time, its log
-# apart. With more than 1 the job runs its own pool of calls: ended from outside (matar_arbol, children first), it
-# also ends any call it launched in between.
+# apart. With more than 1 the job runs its own pool of calls (starting empty): ended from outside (matar_arbol,
+# children first), it also ends any call it launched in between.
 llamadas_aparte() {
+  # The parent's jobs (this job's siblings) are not this job's to stop.
+  TRABAJOS=()
+  MARCAS=()
   if [ "${2:-1}" -gt 1 ]; then trap 'matar_trabajos; exit 143' TERM; fi
   sesion_llamadas "$1" "${2:-1}" >"$(dir_sesion "$1")/llamadas.log" 2>&1
 }
