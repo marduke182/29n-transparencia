@@ -33,15 +33,17 @@ function funcion(nombre: string): string {
 const FUNCIONES = [
   'con_limite', 'real', 'dentro', 'comprobar_separadas', 'rutas_sesion', 'sha256_lote', 'huellas_cache', 'huellas_ejecucion', 'huellas_protegidas', 'sellar', 'verificar_sello', 'opciones_sesion',
   'dir_sesion', 'preparar_conf', 'borrar_conf', 'auditar_conf', 'herramientas_pasada', 'modelo_pasada', 'carpetas_pasada', 'prompts_pasada',
-  'sesion_preparar', 'cargar_sesion', 'llamada_claude', 'ensayo_llamada', 'sesion_llamadas', 'una_llamada', 'sesion_cerrar', 'soltar_sesion',
-  'claude_pasada', 'sesiones_a_la_vez', 'llamadas_aparte', 'limpiar', 'parar',
+  'sesion_preparar', 'cargar_sesion', 'llamada_claude', 'ensayo_llamada', 'sesion_llamadas', 'trabajos_perdidos', 'una_llamada', 'sesion_cerrar', 'soltar_sesion',
+  'claude_pasada', 'sesiones_a_la_vez', 'llamadas_aparte', 'limpiar', 'parar', 'apartar_adjudicacion', 'sesion_juicio', 'paso_adjudicacion',
 ];
 
 const CLAUDE_FALSO = `#!/bin/bash
 entrada="$(cat)"
 n="$(printf '%s' "$entrada" | sed -n 's/^PROMPT=//p')"
 echo "inicio $n" >>"$EVENTOS"
-sleep "$(printf '%s' "$entrada" | sed -n 's/^ESPERA=//p')"
+# TOCAR: a cache document the call changes (what the seal must catch); ESPERA_FIJA: every call this long.
+[ -z "\${TOCAR:-}" ] || echo cambiado >>"$TOCAR"
+sleep "\${ESPERA_FIJA:-$(printf '%s' "$entrada" | sed -n 's/^ESPERA=//p')}"
 echo "fin $n" >>"$EVENTOS"
 case "$entrada" in *FALLA*) exit 7 ;; esac
 printf '{"type":"result","is_error":false,"total_cost_usd":0.5,"structured_output":{"prompt":"%s"}}\\n' "$n"
@@ -60,11 +62,12 @@ function sesiones(escena: string, entorno: Record<string, string> = {}) {
 set -euo pipefail
 R="${raiz}"
 N29_CACHE="$R/cache"; N29_BUZON="$R/buzon"; N29_WORKTREES="$R/wt"; T="$R/t"; EJ="$R/ej"; PRIV="$R/priv"; TMPDIR="$R/tmp"
-SECO=0; LIMITE_CLAUDE=600; PARALELO="\${PARALELO:-4}"; N29_CLAUDE="$R/bin/claude"; N29_PRESUPUESTO_USD=1; PARTIDOS="frente-amplio pp psoe vox"
+SECO=0; LIMITE_CLAUDE=600; PARALELO="\${PARALELO:-4}"; N29_CLAUDE="$R/bin/claude"; N29_PRESUPUESTO_USD=1; PARTIDOS="frente-amplio pp psoe vox"; FIJOS=/x
 CONF=""; BLOQUEO="$R/bloqueo"; mkdir -p "$BLOQUEO"
 export EVENTOS="$R/eventos"; : >"$EVENTOS"
 barrer_tmp() { :; }
-# glue: the configuration of a session (NPROMPTS prompts; prompt FALLA fails), and the answers written by the script.
+# glue: the configuration of a session (NPROMPTS prompts; prompt FALLA fails), and the answers written by the script
+# (a party's adjudication is complete once written; SIN_RESPUESTA's first answer is not written).
 glue() {
   local paso="$1" dir k
   shift
@@ -78,9 +81,14 @@ glue() {
       done
       echo "\${NPROMPTS:-5} llamadas" ;;
     juicio-valida) return 0 ;;
+    adjudicacion-completa) [ -f "$EJ/adjudicado/$2.json" ] ;;
     juicio-guardar)
       echo "guardar $2" >>"$EVENTOS"
-      case "$2" in clasificacion) mkdir -p "$EJ/clasificacion" && echo hecho >"$EJ/clasificacion/$4.json" ;; esac
+      case "$2" in
+        clasificacion) mkdir -p "$EJ/clasificacion" && echo hecho >"$EJ/clasificacion/$4.json" ;;
+        adjudicacion)
+          if [ "$4" = "\${SIN_RESPUESTA:-}" ] && [ ! -e "$R/sin-respuesta" ]; then : >"$R/sin-respuesta"; else mkdir -p "$EJ/adjudicado" && echo hecho >"$EJ/adjudicado/$4.json"; fi ;;
+      esac
       echo "guardadas: $*" ;;
     *) echo "glue $paso $*" ;;
   esac
@@ -92,6 +100,11 @@ eval "$(declare -f sellar | sed '1s/^sellar/sellar_real/')"
 eval "$(declare -f verificar_sello | sed '1s/^verificar_sello/verificar_real/')"
 sellar() { echo "sellar $1" >>"$EVENTOS"; sellar_real "$@"; }
 verificar_sello() { echo "verificar $1" >>"$EVENTOS"; verificar_real "$@"; }
+# Each group job and its k; with CONTAR_HUELLAS, each hash of the cache.
+eval "$(declare -f llamadas_aparte | sed '1s/^llamadas_aparte/aparte_real/')"
+llamadas_aparte() { echo "aparte $1 \${2:-1}" >>"$EVENTOS"; aparte_real "$@"; }
+eval "$(declare -f huellas_cache | sed '1s/^huellas_cache/huellas_real/')"
+huellas_cache() { [ -z "\${CONTAR_HUELLAS:-}" ] || echo "huellas_cache" >>"$EVENTOS"; huellas_real; }
 ${escena}
 `;
   const r = spawnSync(BASH, ['-c', guion], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME, NPROMPTS: '5', ...entorno }, timeout: 120_000 });
@@ -184,6 +197,116 @@ describe('sesiones_a_la_vez (live, stand-in claude)', () => {
     const tres = sesiones(GRUPO, { PARALELO: '3', NPROMPTS: '1' });
     expect(maximo(tres.eventos)).toBe(3);
     expect(sinReloj(tres.salida).replaceAll(tres.raiz, 'R')).toBe(sinReloj(uno.salida).replaceAll(uno.raiz, 'R'));
+  }, 120_000);
+});
+
+describe('sesiones_a_la_vez: the shared check after the calls (live, stand-in claude)', () => {
+  const GRUPO = 'sesiones_a_la_vez /x 0 clasificacion-01 clasificacion-02 clasificacion-03 && echo "RC=0" || echo "RC=$?"';
+
+  it('hashes the cache once to seal and once more, after every call ended, to check every seal', () => {
+    const r = sesiones(GRUPO, { PARALELO: '3', NPROMPTS: '1', CONTAR_HUELLAS: '1' });
+    expect(r.salida, r.error).toContain('RC=0');
+    const huellas = r.eventos.map((e, i) => (e === 'huellas_cache' ? i : -1)).filter((i) => i >= 0);
+    expect(huellas).toHaveLength(2);
+    const ultima = (prefijo: string) => r.eventos.map((e) => e.startsWith(prefijo)).lastIndexOf(true);
+    expect(huellas[0]).toBeLessThan(r.eventos.indexOf('sellar clasificacion-01'));
+    expect(huellas[1]).toBeGreaterThan(ultima('fin'));
+    expect(huellas[1]).toBeLessThan(r.eventos.indexOf('verificar clasificacion-01'));
+    expect(readdirSync(join(r.raiz, 'priv')).filter((f) => f.startsWith('huellas-cache'))).toEqual([]);
+  }, 120_000);
+
+  it('detects a cache document changed during the calls: every seal broken, no answer written', () => {
+    const r = sesiones(`export TOCAR="$N29_CACHE/docs/doc.txt"\n${GRUPO}`, { PARALELO: '3', NPROMPTS: '1' });
+    expect(r.salida, r.error).toContain('RC=1');
+    expect(r.salida).toContain('archivos protegidos cambiados durante la pasada de Claude');
+    expect(r.salida).toContain('la sesión clasificacion-01 no escribe respuestas: su sello se rompió');
+    expect(r.eventos.filter((e) => e.startsWith('guardar'))).toEqual([]);
+    expect(existsSync(join(r.raiz, 'ej', 'clasificacion'))).toBe(false);
+    expect(sobrantes(r.raiz)).toEqual([]);
+  }, 120_000);
+
+  it('refuses to check a seal against the cache hash it was sealed with', () => {
+    const r = sesiones(`sesion_preparar clasificacion-01 >/dev/null
+huellas_cache >"$PRIV/huellas-cache.txt"
+sellar clasificacion-01 "$PRIV/huellas-cache.txt"
+verificar_sello clasificacion-01 "$PRIV/huellas-cache.txt" && echo "RC=0" || echo "RC=$?"
+soltar_sesion clasificacion-01`);
+    expect(r.salida, r.error).toContain('RC=1');
+    expect(r.salida).toContain('la huella de la caché del sello no vale para comprobarlo');
+  }, 60_000);
+});
+
+describe('paso_adjudicacion: the four parties as one sealed group (live, stand-in claude)', () => {
+  const PASO = 'paso_adjudicacion && echo "RC=0" || echo "RC=$?"';
+  const PARTES = ['frente-amplio', 'pp', 'psoe', 'vox'];
+  /** The k each group job got, per party, in launch order. */
+  const ks = (eventos: string[]) => eventos.filter((e) => e.startsWith('aparte ')).map((e) => e.split(' ').slice(1).join(' '));
+
+  it('4 parties x 3 calls at PARALELO 4: never more than 4 calls at once, the same k for every party, logs in party order', () => {
+    const r = sesiones(PASO, { PARALELO: '4', NPROMPTS: '3' });
+    expect(r.salida, r.error).toContain('RC=0');
+    expect(maximo(r.eventos)).toBeLessThanOrEqual(4);
+    expect(maximo(r.eventos)).toBe(4);
+    expect(ks(r.eventos)).toEqual(PARTES.map((p) => `adjudicacion-${p} 1`));
+    expect([...r.salida.matchAll(/^== (adjudicacion-[a-z-]+)$/gm)].map((m) => m[1])).toEqual(PARTES.map((p) => `adjudicacion-${p}`));
+    expect([...r.salida.matchAll(/guardadas: --pasada adjudicacion --partido ([a-z-]+)/g)].map((m) => m[1])).toEqual(PARTES);
+    // Every seal before the first call, every check after the last, before the first answer.
+    const ultima = (prefijo: string) => r.eventos.map((e) => e.startsWith(prefijo)).lastIndexOf(true);
+    const primera = (prefijo: string) => r.eventos.findIndex((e) => e.startsWith(prefijo));
+    expect(ultima('sellar')).toBeLessThan(primera('inicio'));
+    expect(ultima('fin')).toBeLessThan(primera('verificar'));
+    expect(ultima('verificar')).toBeLessThan(primera('guardar'));
+    expect(readdirSync(join(r.raiz, 'ej', 'adjudicado')).sort()).toEqual(PARTES.map((p) => `${p}.json`));
+    expect(sobrantes(r.raiz)).toEqual([]);
+  }, 120_000);
+
+  it('splits PARALELO evenly: 2 pending parties at 4 get k 2 each, 4 parties at 8 get k 2, never above PARALELO', () => {
+    // Two parties already complete (a resumed day): the other two share the 4 calls.
+    const dos = sesiones(`mkdir -p "$EJ/adjudicado"; echo hecho >"$EJ/adjudicado/pp.json"; echo hecho >"$EJ/adjudicado/vox.json"\n${PASO}`, { PARALELO: '4', NPROMPTS: '3', ESPERA_FIJA: '1' });
+    expect(dos.salida, dos.error).toContain('RC=0');
+    expect(ks(dos.eventos)).toEqual(['adjudicacion-frente-amplio 2', 'adjudicacion-psoe 2']);
+    expect(maximo(dos.eventos)).toBe(4);
+    expect(dos.salida).toContain('== adjudicacion-pp: completo');
+    const ocho = sesiones(PASO, { PARALELO: '8', NPROMPTS: '3', ESPERA_FIJA: '1' });
+    expect(ocho.salida, ocho.error).toContain('RC=0');
+    expect(ks(ocho.eventos)).toEqual(PARTES.map((p) => `adjudicacion-${p} 2`));
+    expect(maximo(ocho.eventos)).toBe(8);
+    const tres = sesiones(PASO, { PARALELO: '3', NPROMPTS: '2' });
+    expect(tres.salida, tres.error).toContain('RC=0');
+    expect(ks(tres.eventos)).toEqual(PARTES.map((p) => `adjudicacion-${p} 1`));
+    expect(maximo(tres.eventos)).toBeLessThanOrEqual(3);
+  }, 120_000);
+
+  it('gives the same log as one party after another, the second round included', () => {
+    const uno = sesiones(PASO, { PARALELO: '1', NPROMPTS: '3', SIN_RESPUESTA: 'psoe' });
+    const cuatro = sesiones(PASO, { PARALELO: '4', NPROMPTS: '3', SIN_RESPUESTA: 'psoe' });
+    expect(uno.salida, uno.error).toContain('RC=0');
+    expect(maximo(uno.eventos)).toBe(1);
+    expect(ks(uno.eventos)).toEqual([]);
+    expect(uno.salida).toContain('== adjudicacion-psoe (reintento)');
+    // The second round is a group of one: it gets all PARALELO calls.
+    expect(ks(cuatro.eventos)).toEqual([...PARTES.map((p) => `adjudicacion-${p} 1`), 'adjudicacion-psoe 4']);
+    expect(sinReloj(cuatro.salida).replaceAll(cuatro.raiz, 'R')).toBe(sinReloj(uno.salida).replaceAll(uno.raiz, 'R'));
+  }, 120_000);
+
+  it('a job running its own pool of calls ends them all when stopped, and starts no more', () => {
+    const r = sesiones(
+      `sesion_preparar adjudicacion-pp >/dev/null
+sellar adjudicacion-pp
+TRABAJOS=(); MARCAS=()
+lanzar "$R/fin-grupo" llamadas_aparte adjudicacion-pp 3
+for n in $(seq 1 100); do [ "$(grep -c '^inicio' "$EVENTOS")" -lt 3 ] || break; sleep 0.2; done
+matar_trabajos
+esperar_trabajos || echo "parado"
+sleep 2
+echo "quedan $(pgrep -f "$R/bin/claude" | wc -l | tr -d ' ')"
+soltar_sesion adjudicacion-pp`,
+      { PARALELO: '4', NPROMPTS: '6', ESPERA_FIJA: '30' },
+    );
+    expect(r.salida, r.error).toContain('parado');
+    expect(r.salida).toContain('quedan 0');
+    expect(r.eventos.filter((e) => e.startsWith('inicio'))).toHaveLength(3);
+    expect(r.eventos.filter((e) => e.startsWith('fin'))).toEqual([]);
   }, 120_000);
 });
 

@@ -131,4 +131,25 @@ verificar_sello clasificacion-01 || echo detectado-nuevo
     expect(r.salida).toContain('detectado-nuevo');
     expect(r.salida).toContain('archivos protegidos cambiados');
   });
+
+  it('checks against a cache part computed after the calls, shared by the group: the same verdict as hashing it itself', () => {
+    const r = escena(`
+huellas_cache >"$PRIV/huellas-cache.txt"
+for s in clasificacion-01 clasificacion-02; do sellar "$s" "$PRIV/huellas-cache.txt"; done
+huellas_cache >"$PRIV/huellas-cache.ahora.txt"
+for s in clasificacion-01 clasificacion-02; do verificar_sello "$s" "$PRIV/huellas-cache.ahora.txt" && echo "limpio $s"; done
+printf 'cambiado\\n' >"$N29_CACHE/docs/a.txt"
+huellas_cache >"$PRIV/huellas-cache.ahora.txt"
+for s in clasificacion-01 clasificacion-02; do verificar_sello "$s" "$PRIV/huellas-cache.ahora.txt" || echo "detectado $s"; verificar_sello "$s" || echo "detectado-solo $s"; done
+# The seal's own cache part never checks it (it would compare the seal with itself).
+verificar_sello clasificacion-01 "$PRIV/huellas-cache.txt" || echo rechazado
+`);
+    expect(r.codigo, r.error).toBe(0);
+    for (const s of ['clasificacion-01', 'clasificacion-02']) {
+      expect(r.salida).toContain(`limpio ${s}`);
+      expect(r.salida).toContain(`detectado ${s}`);
+      expect(r.salida).toContain(`detectado-solo ${s}`);
+    }
+    expect(r.salida).toContain('la huella de la caché del sello no vale para comprobarlo\nrechazado');
+  });
 });

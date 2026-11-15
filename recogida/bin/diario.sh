@@ -543,10 +543,14 @@ huellas_protegidas() {
 # Each session keeps its seal in its own folder (dir_sesion), so sessions that run at the same time never share one.
 # sellar <sesión> [archivo]: [archivo] is a huellas_cache output to reuse (sessions sealed together share one).
 sellar() { mkdir -p "$(dir_sesion "$1")" && huellas_protegidas "$1" "${2:-}" >"$(dir_sesion "$1")/sello.txt"; }
+# verificar_sello <sesión> [archivo]: [archivo] is a huellas_cache output computed after every call of the session
+# (sessions checked together share one, sesiones_a_la_vez); never the one computed when sealing (huellas-cache.txt):
+# that would compare the seal with itself.
 verificar_sello() {
   local d
   d="$(dir_sesion "$1")"
-  huellas_protegidas "$1" >"$d/sello.ahora.txt"
+  case "${2:-}" in */huellas-cache.txt) echo "la huella de la caché del sello no vale para comprobarlo"; return 1 ;; esac
+  huellas_protegidas "$1" "${2:-}" >"$d/sello.ahora.txt"
   if ! cmp -s "$d/sello.txt" "$d/sello.ahora.txt"; then
     echo "archivos protegidos cambiados durante la pasada de Claude:"
     diff "$d/sello.txt" "$d/sello.ahora.txt" || true
@@ -822,6 +826,8 @@ sesion_llamadas() {
   i=1
   while [ "$i" -le "$N" ]; do
     esperar_hueco "$paralelo" || { matar_trabajos; codigo=1; break; }
+    # A call stopped from outside (matar_arbol ends a group job's calls before the job): no more are started.
+    if [ "$paralelo" -gt 1 ] && trabajos_perdidos; then echo "llamadas paradas desde fuera: no se empiezan más"; matar_trabajos; codigo=1; break; fi
     if [ "$paralelo" = 1 ]; then
       una_llamada "$pasada" "$i" "$inicio" 1 || { codigo=1; break; }
     else
@@ -841,6 +847,18 @@ sesion_llamadas() {
     [ ! -f "$d/validos-$i.tsv" ] || cat "$d/validos-$i.tsv" >>"$d/validos.tsv"
   done
   return $codigo
+}
+# trabajos_perdidos: whether a job of this shell ended without its marca (killed: lanzar writes the marca of every
+# job that ends by itself, before it ends). The running jobs are counted first: a job that ends after that has its
+# marca by the time the marcas are counted.
+trabajos_perdidos() {
+  local k=0 sin_marca=0 vivos
+  vivos="$(trabajos_vivos)"
+  while [ "$k" -lt ${#MARCAS[@]} ]; do
+    [ -f "${MARCAS[$k]}" ] || sin_marca=$((sin_marca + 1))
+    k=$((k + 1))
+  done
+  [ "$sin_marca" -gt "$vivos" ]
 }
 # una_llamada <pasada> <i> <inicio> <paralelo>: decides call <i> (kept from an earlier round, not sent, out of
 # time, or made) and makes it: in the foreground with <paralelo> 1, otherwise as a background job. Its answer
@@ -898,10 +916,12 @@ una_llamada() {
   return 0
 }
 
-# sesion_cerrar <nombre> <codigo>: after the seal was checked (<codigo> 1 if it broke), the script checks and writes
-# the session's answers, keeps the audit copies and removes the configuration. Returns 1 if anything failed.
+# sesion_cerrar <nombre> <codigo>: after the seal was checked (<codigo> 1 if the calls could not go on, 2 if the seal
+# broke), the script checks and writes the session's answers (none when the seal broke), keeps the audit copies and
+# removes the configuration. Returns 1 if anything failed.
 sesion_cerrar() {
-  local pasada="$1" codigo="$2" d resto salida guardado i salidas=()
+  local pasada="$1" codigo="$2" d resto salida guardado i salidas=() roto=0
+  [ "$codigo" != 2 ] || { roto=1; codigo=1; }
   d="$(dir_sesion "$pasada")"
   [ -f "$d/salidas.txt" ] || : >"$d/salidas.txt"
   while IFS= read -r salida; do salidas+=("$salida"); done <"$d/salidas.txt"
@@ -913,14 +933,19 @@ sesion_cerrar() {
   CONF="$(cat "$d/conf")"
   # What the session's calls reported they cost, kept with the day for information (outside the seals).
   cat "$d/gasto.tsv" >>"$EJ/gasto.tsv" || codigo=1
-  # The valid adjudication batches, kept for a second round (after the seal: they are the script's own files).
-  while IFS="$(printf '\t')" read -r salida guardado; do
-    [ -n "$salida" ] || continue
-    mkdir -p "$(dirname "$guardado")" && cp "$salida" "$guardado" || codigo=1
-  done <"$d/validos.tsv"
-  # An answer that is missing or does not match its schema is not written: the gate after the pass (busqueda-completa,
-  # clasificacion-completa, hechos-completo, adjudicacion-completa) finds it missing and retries or fails, as before.
-  glue juicio-guardar "${SESION[@]}" --salidas ${salidas[@]+"${salidas[@]}"} || echo "la sesión $pasada dejó respuestas que no valen: las comprobaciones siguientes deciden"
+  if [ "$roto" = 0 ]; then
+    # The valid adjudication batches, kept for a second round (after the seal: they are the script's own files).
+    while IFS="$(printf '\t')" read -r salida guardado; do
+      [ -n "$salida" ] || continue
+      mkdir -p "$(dirname "$guardado")" && cp "$salida" "$guardado" || codigo=1
+    done <"$d/validos.tsv"
+    # An answer that is missing or does not match its schema is not written: the gate after the pass (busqueda-completa,
+    # clasificacion-completa, hechos-completo, adjudicacion-completa) finds it missing and retries or fails, as before.
+    glue juicio-guardar "${SESION[@]}" --salidas ${salidas[@]+"${salidas[@]}"} || echo "la sesión $pasada dejó respuestas que no valen: las comprobaciones siguientes deciden"
+  else
+    # A broken seal: nothing of this session is written (only the audit copies below); the day stops.
+    echo "la sesión $pasada no escribe respuestas: su sello se rompió"
+  fi
   # Search and classification sessions run before the adjudication: its answers must not exist yet.
   if [ "$pasada" = busqueda ] || [ "$pasada" = busqueda-reintento ] || [ "${pasada#clasificacion-}" != "$pasada" ]; then
     resto="$(cd "$EJ" && find . -maxdepth 1 \( -name adjudicado -o -name 'hechos.json*' \) -print)"
@@ -954,7 +979,7 @@ claude_pasada() {
   sesion_preparar "$pasada" || { soltar_sesion "$pasada"; return 1; }
   sellar "$pasada" || return $?
   sesion_llamadas "$pasada" "$PARALELO" || codigo=1
-  verificar_sello "$pasada" || codigo=1
+  verificar_sello "$pasada" || codigo=2
   sesion_cerrar "$pasada" "$codigo"
 }
 
@@ -995,16 +1020,19 @@ ensayar_sesion() {
   verificar_sello "$nombre" || return 1
 }
 
-# sesiones_a_la_vez <carpeta-de-fijos> <comprobar> <nombre…>: classification sessions side by side, PARALELO at a
-# time (one call each, so the calls of a session run one after another). With <comprobar> 1, a batch whose
-# answers are all there and valid is not redone (a resumed day). Every pending session is prepared first, one
-# after another (glue claude writes recortes/<sesión>.json); live, all are then sealed before any call is sent,
-# and all seals are checked before any answer is written, so no session's answers ever change another's seal.
-# --seco seals, writes and checks each one after another, as ensayar_sesion. Each session's log is kept apart
-# and goes to diario.log whole, in order: the same lines as one session after another. A failure stops the
-# group once every session in flight has ended, as it would stop the loop.
+# sesiones_a_la_vez <carpeta-de-fijos> <comprobar> <nombre…>: classification batches or party adjudications side by
+# side. A classification batch is one call (k 1), PARALELO batches at a time. The adjudications of a group share one
+# k = max(1, PARALELO / sessions): each runs its calls k at a time, PARALELO / k sessions at a time, so never more
+# than PARALELO calls at once and every party gets the same k. With <comprobar> 1, a batch whose answers are all
+# there and valid is not redone (a resumed day). Every pending session is prepared first, one after another (glue
+# claude writes recortes/<sesión>.json); live, all are then sealed before any call is sent, and once every session
+# ended all seals are checked (the cache hashed once, again, for all) before any answer is written, so no session's
+# answers ever change another's seal. --seco seals, writes and checks each one after another, as ensayar_sesion.
+# Each session's log is kept apart and goes to diario.log whole, in order: the same lines as one session after
+# another (SUFIJO_GRUPO, when set, follows each "== <sesión>" header). A failure stops the group once every
+# session in flight has ended, as it would stop the loop.
 sesiones_a_la_vez() {
-  local fijos="$1" comprobar="$2" nombre codigo=0 d
+  local fijos="$1" comprobar="$2" nombre codigo=0 d k=1
   shift 2
   local nombres=() pendientes=()
   FIJOS_SESION=(--fijos "$fijos")
@@ -1015,7 +1043,7 @@ sesiones_a_la_vez() {
       continue
     fi
     if [ "$codigo" = 0 ]; then
-      { echo "== $nombre"; sesion_preparar "$nombre"; } >"$PRIV/log-$nombre.txt" 2>&1 || { soltar_sesion "$nombre"; codigo=1; }
+      { echo "== $nombre${SUFIJO_GRUPO:-}"; sesion_preparar "$nombre"; } >"$PRIV/log-$nombre.txt" 2>&1 || { soltar_sesion "$nombre"; codigo=1; }
       pendientes+=("$nombre")
     fi
     [ "$codigo" = 0 ] || break
@@ -1029,19 +1057,32 @@ sesiones_a_la_vez() {
     done
     rm -f "$PRIV/huellas-cache.txt"
   fi
+  case "${pendientes[0]-}" in
+    adjudicacion-*) k=$((PARALELO / ${#pendientes[@]})); [ "$k" -ge 1 ] || k=1 ;;
+  esac
   if [ "$codigo" = 0 ]; then
     TRABAJOS=()
     MARCAS=()
     for nombre in ${pendientes[@]+"${pendientes[@]}"}; do
-      esperar_hueco "$PARALELO" || { matar_trabajos; codigo=1; break; }
-      lanzar "$(dir_sesion "$nombre")/fin" llamadas_aparte "$nombre"
+      esperar_hueco $((PARALELO / k)) || { matar_trabajos; codigo=1; break; }
+      lanzar "$(dir_sesion "$nombre")/fin" llamadas_aparte "$nombre" "$k"
     done
     esperar_trabajos || codigo=1
   fi
   if [ "$codigo" = 0 ] && [ "$SECO" = 0 ]; then
-    for nombre in ${pendientes[@]+"${pendientes[@]}"}; do
-      verificar_sello "$nombre" >"$(dir_sesion "$nombre")/sello.log" 2>&1 || echo 1 >"$(dir_sesion "$nombre")/sello-roto"
-    done
+    # Every session of the group has ended: the cache is hashed once more, now, for every check (never the seal's
+    # huellas-cache.txt, removed above). If it cannot be hashed, every seal counts as broken.
+    if huellas_cache >"$PRIV/huellas-cache.ahora.txt"; then
+      for nombre in ${pendientes[@]+"${pendientes[@]}"}; do
+        verificar_sello "$nombre" "$PRIV/huellas-cache.ahora.txt" >"$(dir_sesion "$nombre")/sello.log" 2>&1 || echo 1 >"$(dir_sesion "$nombre")/sello-roto"
+      done
+    else
+      for nombre in ${pendientes[@]+"${pendientes[@]}"}; do
+        echo "no se pudo calcular la huella de la caché tras las llamadas" >"$(dir_sesion "$nombre")/sello.log"
+        echo 1 >"$(dir_sesion "$nombre")/sello-roto"
+      done
+    fi
+    rm -f "$PRIV/huellas-cache.ahora.txt"
   fi
   for nombre in "${nombres[@]}"; do
     d="$(dir_sesion "$nombre")"
@@ -1055,13 +1096,18 @@ sesiones_a_la_vez() {
     elif [ "$SECO" = 1 ]; then
       { sellar "$nombre" && sesion_cerrar "$nombre" 0 && verificar_sello "$nombre"; } || codigo=1
     else
-      sesion_cerrar "$nombre" "$([ -f "$d/sello-roto" ] && echo 1 || echo 0)" || codigo=1
+      sesion_cerrar "$nombre" "$([ -f "$d/sello-roto" ] && echo 2 || echo 0)" || codigo=1
     fi
   done
   return $codigo
 }
-# llamadas_aparte <nombre>: the calls of one session of a group, one after another, its log apart.
-llamadas_aparte() { sesion_llamadas "$1" 1 >"$(dir_sesion "$1")/llamadas.log" 2>&1; }
+# llamadas_aparte <nombre> [paralelo]: the calls of one session of a group, [paralelo] (default 1) at a time, its log
+# apart. With more than 1 the job runs its own pool of calls: ended from outside (matar_arbol, children first), it
+# also ends any call it launched in between.
+llamadas_aparte() {
+  if [ "${2:-1}" -gt 1 ]; then trap 'matar_trabajos; exit 143' TERM; fi
+  sesion_llamadas "$1" "${2:-1}" >"$(dir_sesion "$1")/llamadas.log" 2>&1
+}
 
 # LOTES: the classification batches of a round, in order: <nn> or <nnn> (prefix ""), or reintento-<nn> (prefix
 # "reintento-"); any other file in lotes/ named clasificar-*.json stops the stage.
@@ -1153,20 +1199,34 @@ paso_hechos() {
 # alphabetical order, each with the same prompt and its own budget. A party
 # whose answer is complete is not redone; one still missing after its session
 # gets one more. adjudicacion-completa, the next stage, is the final check.
+# With PARALELO above 1, the pending parties of a round are one sealed group
+# (sesiones_a_la_vez): their earlier answers are moved aside first, then all are
+# sealed, called side by side with the same k calls each, checked and written.
 paso_adjudicacion() {
-  local p ronda faltan
+  local p ronda faltan SUFIJO_GRUPO=""
+  local pendientes=()
   for ronda in 1 2; do
     faltan=0
+    pendientes=()
     for p in $PARTIDOS; do
       if glue adjudicacion-completa --partido "$p" >/dev/null; then
         [ "$ronda" = 2 ] || echo "== adjudicacion-$p: completo"
         continue
       fi
       faltan=1
+      if [ "$PARALELO" -gt 1 ]; then pendientes+=("$p"); continue; fi
       if [ "$ronda" = 1 ]; then echo "== adjudicacion-$p"; else echo "== adjudicacion-$p (reintento)"; fi
       apartar_adjudicacion "adjudicado/$p.json" "adjudicado/$p.json.error.txt" || return $?
       sesion_juicio "adjudicacion-$p" || return $?
     done
+    if [ ${#pendientes[@]} -gt 0 ]; then
+      # Every pending party's earlier answer moved aside before any seal: no seal may cover it.
+      for p in "${pendientes[@]}"; do
+        apartar_adjudicacion "adjudicado/$p.json" "adjudicado/$p.json.error.txt" || return $?
+      done
+      if [ "$ronda" = 1 ]; then SUFIJO_GRUPO=""; else SUFIJO_GRUPO=" (reintento)"; fi
+      sesiones_a_la_vez "$FIJOS/juicio" 0 $(printf 'adjudicacion-%s ' "${pendientes[@]}") || return $?
+    fi
     [ "$faltan" = 1 ] || break
   done
 }

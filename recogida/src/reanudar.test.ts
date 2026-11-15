@@ -179,7 +179,10 @@ fi
     // The classification is not redone; the kept facts and frente-amplio are not either.
     expect(etapas.split('reanudar\t')[1]).not.toMatch(/^(tareas-clasificar|clasificacion)\t/m);
     expect(etapas).toMatch(/^hechos\tok\t\nadjudicacion\tok\t\nadjudicacion-completa\tok\t$/m);
-    expect(readFileSync(sesiones, 'utf8')).toBe('pp\npsoe\nvox\npp\n');
+    // The first round's parties run side by side (N29_PARALELO 4): any order; pp's retry comes after.
+    const llamadas = readFileSync(sesiones, 'utf8').split('\n').filter(Boolean);
+    expect([...llamadas.slice(0, 3)].sort()).toEqual(['pp', 'psoe', 'vox']);
+    expect(llamadas.slice(3)).toEqual(['pp']);
     expect(readFileSync(join(ej, 'adjudicado', 'frente-amplio.json'), 'utf8')).toBe(valida('frente-amplio'));
     expect(readFileSync(join(ej, 'anterior', 'adjudicacion-1', 'adjudicado', 'vox.json.error.txt'), 'utf8')).toBe('{"partido": "vox", ...\n');
     // Each session's audit copy under its own name; pp's first attempt kept as .intento-1.
@@ -228,7 +231,10 @@ fi
     const { salida } = diario('--reanudar', sellar());
     expect(salida).not.toMatch(/FALLO en adjudicacion/);
     // pp's first call failed and its retry was still made, though the reported costs add up to more than 1 dollar.
-    expect(readFileSync(sesiones, 'utf8')).toBe('pp\npsoe\nvox\npp\n');
+    // The first round's parties run side by side (N29_PARALELO 4): any order; pp's retry comes after.
+    const llamadas = readFileSync(sesiones, 'utf8').split('\n').filter(Boolean);
+    expect([...llamadas.slice(0, 3)].sort()).toEqual(['pp', 'psoe', 'vox']);
+    expect(llamadas.slice(3)).toEqual(['pp']);
     expect(readFileSync(join(ej, 'etapas.tsv'), 'utf8')).toMatch(/^adjudicacion-completa\tok\t$/m);
     // Session, call, reported cost and seconds, for information.
     expect(readFileSync(join(ej, 'gasto.tsv'), 'utf8')).toMatch(/^adjudicacion-pp\t1\t0\.9\t\d+\nadjudicacion-psoe\t1\t0\.9\t\d+\nadjudicacion-vox\t1\t0\.9\t\d+\nadjudicacion-pp\t1\t0\.9\t\d+\n$/);
