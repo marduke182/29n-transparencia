@@ -31,7 +31,7 @@ function funcion(nombre: string): string {
   return lineas.slice(inicio, fin + 1).join('\n');
 }
 const FUNCIONES = [
-  'con_limite', 'real', 'dentro', 'comprobar_separadas', 'rutas_sesion', 'huellas_protegidas', 'sellar', 'verificar_sello', 'opciones_sesion',
+  'con_limite', 'real', 'dentro', 'comprobar_separadas', 'rutas_sesion', 'sha256_lote', 'huellas_cache', 'huellas_ejecucion', 'huellas_protegidas', 'sellar', 'verificar_sello', 'opciones_sesion',
   'dir_sesion', 'preparar_conf', 'borrar_conf', 'auditar_conf', 'herramientas_pasada', 'modelo_pasada', 'carpetas_pasada', 'prompts_pasada',
   'sesion_preparar', 'cargar_sesion', 'llamada_claude', 'ensayo_llamada', 'sesion_llamadas', 'una_llamada', 'sesion_cerrar', 'soltar_sesion',
   'claude_pasada', 'sesiones_a_la_vez', 'llamadas_aparte', 'limpiar', 'parar',

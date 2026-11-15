@@ -298,16 +298,27 @@ punto_de_reanudacion() {
     *) return 1 ;;
   esac
 }
+# sha256_lote <carpeta>: sha256 of the files whose paths (relative to <carpeta>, one per line) come on stdin, in that
+# order. One shasum per batch of files, not one per file; same output as shasum on each path in turn (NUL-separated, so
+# names with spaces are safe).
+sha256_lote() {
+  local base="$1" f
+  while IFS= read -r f; do printf '%s\0' "$base/$f"; done | xargs -r -0 shasum -a 256
+}
+# huellas_cache: sha256 of every cached document and of bloqueados.json.
+huellas_cache() {
+  if [ -d "$N29_CACHE/docs" ]; then
+    (cd "$N29_CACHE" && find docs -type f -print) | LC_ALL=C sort | sha256_lote "$N29_CACHE"
+  fi
+  if [ -f "$N29_CACHE/bloqueados.json" ]; then shasum -a 256 "$N29_CACHE/bloqueados.json"; fi
+}
 # sello_ejecucion: sha256 of every file of the run folder (but the log, the
 # stage table, the summaries and the seal itself), every cached document and
 # bloqueados.json. Written when a resumable stage fails; checked on --reanudar.
 sello_ejecucion() {
   (cd "$EJ" && find . -type f ! -name diario.log ! -name etapas.tsv ! -name gasto.tsv ! -name 'resumen*.md' ! -name reanudar.sello -print) |
-    LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$EJ/$f"; done
-  if [ -d "$N29_CACHE/docs" ]; then
-    (cd "$N29_CACHE" && find docs -type f -print) | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$N29_CACHE/$f"; done
-  fi
-  if [ -f "$N29_CACHE/bloqueados.json" ]; then shasum -a 256 "$N29_CACHE/bloqueados.json"; fi
+    LC_ALL=C sort | sha256_lote "$EJ"
+  huellas_cache
 }
 sellar_para_reanudar() {
   sello_ejecucion >"$EJ/reanudar.sello" && shasum -a 256 "$EJ/reanudar.sello" | cut -d' ' -f1
@@ -505,7 +516,8 @@ rutas_sesion() {
     *) return 1 ;;
   esac
 }
-huellas_protegidas() {
+# huellas_ejecucion <sesión>: sha256 of the run folder's sealed files (session-specific).
+huellas_ejecucion() {
   local pasada="$1" rutas
   (
     cd "$EJ" || exit 1
@@ -520,14 +532,17 @@ huellas_protegidas() {
       echo "sesión desconocida: $pasada" >&2
       exit 1
     fi
-  ) | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$EJ/$f"; done
-  if [ -d "$N29_CACHE/docs" ]; then
-    (cd "$N29_CACHE" && find docs -type f -print) | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$N29_CACHE/$f"; done
-  fi
-  if [ -f "$N29_CACHE/bloqueados.json" ]; then shasum -a 256 "$N29_CACHE/bloqueados.json"; fi
+  ) | LC_ALL=C sort | sha256_lote "$EJ"
+}
+# huellas_protegidas <sesión> [archivo]: the run folder part, then the cache part (the contents of [archivo], a
+# huellas_cache output computed earlier, when given; computed now otherwise).
+huellas_protegidas() {
+  huellas_ejecucion "$1" || return $?
+  if [ -n "${2:-}" ]; then cat "$2"; else huellas_cache; fi
 }
 # Each session keeps its seal in its own folder (dir_sesion), so sessions that run at the same time never share one.
-sellar() { mkdir -p "$(dir_sesion "$1")" && huellas_protegidas "$1" >"$(dir_sesion "$1")/sello.txt"; }
+# sellar <sesión> [archivo]: [archivo] is a huellas_cache output to reuse (sessions sealed together share one).
+sellar() { mkdir -p "$(dir_sesion "$1")" && huellas_protegidas "$1" "${2:-}" >"$(dir_sesion "$1")/sello.txt"; }
 verificar_sello() {
   local d
   d="$(dir_sesion "$1")"
@@ -1006,7 +1021,13 @@ sesiones_a_la_vez() {
     [ "$codigo" = 0 ] || break
   done
   if [ "$codigo" = 0 ] && [ "$SECO" = 0 ]; then
-    for nombre in ${pendientes[@]+"${pendientes[@]}"}; do sellar "$nombre" || { codigo=1; break; }; done
+    # The cache is the same for every session sealed here (nothing runs between the seals): hash it once.
+    huellas_cache >"$PRIV/huellas-cache.txt" || codigo=1
+    for nombre in ${pendientes[@]+"${pendientes[@]}"}; do
+      [ "$codigo" = 0 ] || break
+      sellar "$nombre" "$PRIV/huellas-cache.txt" || { codigo=1; break; }
+    done
+    rm -f "$PRIV/huellas-cache.txt"
   fi
   if [ "$codigo" = 0 ]; then
     TRABAJOS=()
