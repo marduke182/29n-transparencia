@@ -715,6 +715,34 @@ export async function extraer(tipo: string, cuerpo: Uint8Array): Promise<{ ext: 
   return { ext: 'txt', texto, raw: texto };
 }
 
+/**
+ * Indices of `items` interleaved round-robin across hosts: one from each host
+ * in turn (hosts in order of first appearance), the order inside a host kept.
+ * Fetching in this order lets one host's interval pass while another is served.
+ */
+export function ordenPorHost<T>(items: readonly T[], host: (t: T) => string): number[] {
+  const colas = new Map<string, number[]>();
+  items.forEach((item, i) => {
+    const h = host(item);
+    const cola = colas.get(h);
+    if (cola) cola.push(i);
+    else colas.set(h, [i]);
+  });
+  const grupos = [...colas.values()];
+  const orden: number[] = [];
+  for (let ronda = 0; orden.length < items.length; ronda++) {
+    for (const grupo of grupos) if (ronda < grupo.length) orden.push(grupo[ronda]!);
+  }
+  return orden;
+}
+
+/** Runs `tarea` one item at a time in `ordenPorHost` order; results come back in the items' own order. */
+export async function enOrdenPorHost<T, R>(items: readonly T[], host: (t: T) => string, tarea: (t: T) => Promise<R>): Promise<R[]> {
+  const resultados = new Array<R>(items.length);
+  for (const i of ordenPorHost(items, host)) resultados[i] = await tarea(items[i]!);
+  return resultados;
+}
+
 /** Fetches one URL and stores it in the cache; returns the fetch result and, when ok, what was stored. */
 export async function traerYGuardar(traedor: Traedor, raizCache: string, url: string, via: Via = 'web', extra?: Record<string, unknown>): Promise<{ respuesta: Respuesta; guardado?: Guardado }> {
   const respuesta = await traedor.traer(url);

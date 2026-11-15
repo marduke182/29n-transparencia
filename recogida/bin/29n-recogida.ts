@@ -22,7 +22,7 @@ import { ORIGEN_VIDEOS, leerBuzon, leerListaEnlaces } from '../src/buzon.ts';
 import { accesoDesdeRegistro, descubrir, leerCandidatos, leerRegistro, type Atrasos, type Descubrimiento } from '../src/descubrir.ts';
 import { citableEn, hostsRegistrados, lectorCache } from '../src/citas.ts';
 import { fusionar } from '../src/fusionar.ts';
-import { Traedor, bloqueosDelDia, escribirBloqueados, guardarDesdeFeed, guardarVetos, hostsVetadosRobots, leerBloqueados, leerVetos, traerEnlaces, traerYGuardar } from '../src/traer.ts';
+import { Traedor, bloqueosDelDia, enOrdenPorHost, escribirBloqueados, guardarDesdeFeed, guardarVetos, hostDe, hostsVetadosRobots, leerBloqueados, leerVetos, traerEnlaces, traerYGuardar } from '../src/traer.ts';
 import { detectarBinarios, faltan, transcribir } from '../src/transcripciones.ts';
 
 const AYUDA = `Uso: 29n-recogida <descubrir|traer|buzon|enlaces|transcribir|binarios|fusionar> --fecha AAAA-MM-DD [opciones]`;
@@ -106,17 +106,16 @@ async function main() {
       const carpeta = carpetaEjecucion(cache, dia);
       const descubierto = JSON.parse(await readFile(join(carpeta, 'descubrir.json'), 'utf8')) as Descubrimiento;
       const { traedor, guardar } = await traedorDelDia(cache, dia);
-      const informe = [];
-      for (const candidato of descubierto.candidatos) {
+      // One request at a time, hosts interleaved so their 5 s intervals overlap; the report keeps the candidates' order.
+      const informe = await enOrdenPorHost(descubierto.candidatos, (c) => { try { return hostDe(c.url); } catch { return ''; } }, async (candidato) => {
         if (candidato.contenido_feed) {
           // The host's pages block: keep the feed's own text, never request the page.
           const guardado = await guardarDesdeFeed(cache, dia, { url: candidato.url, contenido: candidato.contenido_feed, listado: candidato.listado, extra: { emisor: candidato.emisor, genero: candidato.genero } });
-          informe.push({ url: candidato.url, estado: 'feed', id: guardado.id, cache: guardado.estado });
-          continue;
+          return { url: candidato.url, estado: 'feed', id: guardado.id, cache: guardado.estado };
         }
         const { respuesta, guardado } = await traerYGuardar(traedor, cache, candidato.url, candidato.metodo, { emisor: candidato.emisor, genero: candidato.genero });
-        informe.push({ url: candidato.url, estado: respuesta.estado, ...(guardado ? { id: guardado.id, cache: guardado.estado } : {}), ...('motivo' in respuesta ? { motivo: respuesta.motivo } : {}) });
-      }
+        return { url: candidato.url, estado: respuesta.estado, ...(guardado ? { id: guardado.id, cache: guardado.estado } : {}), ...('motivo' in respuesta ? { motivo: respuesta.motivo } : {}) };
+      });
       await guardar();
       await writeFile(join(carpeta, 'traer.json'), json({ fecha: dia, resultados: informe, bloqueados: traedor.bloqueados }));
       console.log(`${informe.filter((r) => r.estado === 'ok').length}/${informe.length} traídos; bloqueados: ${Object.keys(traedor.bloqueados).join(', ') || 'ninguno'}`);

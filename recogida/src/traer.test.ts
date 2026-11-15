@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Traedor, USER_AGENT, bloqueosDelDia, escribirBloqueados, leerBloqueados, decodificarCuerpo, crearFetchSeguro, direccionInterna, firmaAntibots, gruposIPv6, guardarVetos, leerRobots, limpiarEvidencia, MAX_EVIDENCIA, lookupPublico, motivoBloqueo, motivoHostNoPublico, permitido, vetoClaude } from './traer.ts';
+import { Traedor, USER_AGENT, enOrdenPorHost, hostDe, ordenPorHost, bloqueosDelDia, escribirBloqueados, leerBloqueados, decodificarCuerpo, crearFetchSeguro, direccionInterna, firmaAntibots, gruposIPv6, guardarVetos, leerRobots, limpiarEvidencia, MAX_EVIDENCIA, lookupPublico, motivoBloqueo, motivoHostNoPublico, permitido, vetoClaude } from './traer.ts';
 
 type Ruta = { status: number; body?: string; headers?: Record<string, string> };
 
@@ -446,5 +446,46 @@ describe('vetoClaude: RFC 9309 group matching', () => {
     expect(veto.permitido[0]!.length).toBe(100);
     expect(limpiarEvidencia(`a\u0000b<c>\`d\`\n${'x'.repeat(500)}`)).toHaveLength(MAX_EVIDENCIA);
     expect(limpiarEvidencia('a\u0000b<c>`d`')).toBe('a b c d');
+  });
+});
+
+describe('ordenPorHost', () => {
+  const host = (u: string) => hostDe(u);
+  it('interleaves hosts round-robin, keeping the order inside each host', () => {
+    const urls = ['https://a.es/1', 'https://a.es/2', 'https://a.es/3', 'https://b.es/1', 'https://b.es/2', 'https://c.es/1'];
+    expect(ordenPorHost(urls, host).map((i) => urls[i])).toEqual(['https://a.es/1', 'https://b.es/1', 'https://c.es/1', 'https://a.es/2', 'https://b.es/2', 'https://a.es/3']);
+  });
+  it('treats www.x and x as one host', () => {
+    const urls = ['https://www.a.es/1', 'https://b.es/1', 'https://a.es/2'];
+    expect(ordenPorHost(urls, host)).toEqual([0, 1, 2]);
+    expect(ordenPorHost(['https://www.a.es/1', 'https://a.es/2', 'https://b.es/1'], host)).toEqual([0, 2, 1]);
+  });
+  it('handles empty input', () => {
+    expect(ordenPorHost([], host)).toEqual([]);
+  });
+  it('keeps the report in candidate order and overlaps the per-host waits', async () => {
+    const urls = ['https://a.es/1', 'https://a.es/2', 'https://a.es/3', 'https://b.es/1', 'https://b.es/2', 'https://b.es/3'];
+    const rutas: Record<string, Ruta> = { 'https://a.es/robots.txt': { status: 404 }, 'https://b.es/robots.txt': { status: 404 } };
+    for (const u of [...urls, 'https://a.es/0', 'https://b.es/0']) rutas[u] = { status: 200, body: u };
+    /** A fetcher whose robots.txt are read and whose slots are free, as in the middle of a run. */
+    const preparado = async () => {
+      const e = sinEspera();
+      const traedor = new Traedor({ fecha: '2026-11-10', fetch: fetchFalso(rutas).fn, resolver: e.resolver, reloj: e.reloj, esperar: e.esperar, intervaloMs: 5000 });
+      await traedor.traer('https://a.es/0');
+      await traedor.traer('https://b.es/0');
+      await e.esperar(5000);
+      e.esperas.length = 0;
+      return { traedor, e };
+    };
+    const total = (e: { esperas: number[] }) => e.esperas.reduce((a, b) => a + b, 0);
+
+    const entrelazado = await preparado();
+    const informe = await enOrdenPorHost(urls, host, async (u) => ((await entrelazado.traedor.traer(u)).estado === 'ok' ? u : 'fallo'));
+    expect(informe).toEqual(urls);
+    expect(total(entrelazado.e)).toBe(2 * 5000);
+
+    const agrupado = await preparado();
+    for (const u of urls) await agrupado.traedor.traer(u);
+    expect(total(agrupado.e)).toBe(4 * 5000);
   });
 });
