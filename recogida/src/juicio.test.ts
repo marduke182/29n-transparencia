@@ -45,6 +45,25 @@ describe('validarEsquema and respuestaEstructurada: the answer of each pass, che
     expect(validarEsquema(ESQUEMAS.busqueda, { respuestas: [{ salida: 'x', respuesta: { a: 1 } }], avisos: [] })).toEqual(['$.respuestas[0].respuesta: es object, se esperaba string']);
   });
 
+  it('asks for antes and ahora as text in every proposed and shared-fact item, and rejects anything else', () => {
+    const salida = (valor: unknown) => ({ type: 'result', is_error: false, structured_output: valor });
+    const fuente = { url: 'https://medio.es/peaje', medio: 'Medio' };
+    const item = (antes: unknown) => ({ texto: 'Cambia de postura sobre el peaje.', estado: 'VERIFICADO', antes, ahora: 'Ahora lo rechaza.', fuentes: [fuente], otro: 1 });
+    const adjudicacion = (partido: string, antes: unknown) => salida({ partido, propuestas: [{ partido, pregunta: 'Q5', seccion: 'cambios', item: item(antes) }], decisiones: [], objeciones_hechos: [], hosts_sin_registrar: [], avisos: [] });
+    const hechos = (antes: unknown) => salida({ hechos: [{ hecho: 'peaje-2026-11-14', pregunta: 'Q5', seccion: 'cambios', partidos: ['pp', 'vox'], item: item(antes) }], descartados: [], avisos: [] });
+    const objeto = { texto: 'Antes lo defendía.', fuente: fuente.url };
+    for (const partido of ['pp', 'vox']) {
+      expect(respuestaEstructurada('adjudicacion', adjudicacion(partido, 'Antes lo defendía.')).errores).toEqual([]);
+      expect(respuestaEstructurada('adjudicacion', adjudicacion(partido, objeto)).errores).toEqual(['$.propuestas[0].item.antes: es object, se esperaba string']);
+    }
+    expect(respuestaEstructurada('hechos', hechos('Antes lo defendía.')).errores).toEqual([]);
+    expect(respuestaEstructurada('hechos', hechos(objeto)).errores).toEqual(['$.hechos[0].item.antes: es object, se esperaba string']);
+    // The schema claude gets says so; other item keys stay open.
+    for (const esquema of [ESQUEMAS.adjudicacion.properties.propuestas, ESQUEMAS.hechos.properties.hechos]) {
+      expect(esquema.items!.properties!.item).toEqual({ type: 'object', properties: { antes: { type: 'string' }, ahora: { type: 'string' } } });
+    }
+  });
+
   it('joins the batches of one pass in order', () => {
     const a = { partido: 'pp', propuestas: [1], decisiones: [1], objeciones_hechos: [], hosts_sin_registrar: ['b.es'], avisos: [] };
     const b = { partido: 'pp', propuestas: [2], decisiones: [2], objeciones_hechos: [], hosts_sin_registrar: ['a.es', 'b.es'], avisos: ['x'] };

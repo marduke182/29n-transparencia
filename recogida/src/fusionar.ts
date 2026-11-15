@@ -24,7 +24,11 @@
  * - Rules the site checks on every item, refused here so the day's data passes
  *   them: a bulo is VERIFICADO (the fact-checker's page is the primary record of
  *   its own verdict), and no quote (`cita` or «…» in a text field) has 15 words
- *   or more.
+ *   or more; a `cambios` item has `antes` and `ahora` as text; a bulo whose
+ *   matiz states a fact-checker label («X lo califica de «Y».») has the
+ *   veredicto the site's VEREDICTO_POR_ETIQUETA maps it to (equidad.ts, read
+ *   as text from the site; when it cannot be read, that check is skipped with
+ *   an aviso and the site's build still makes it).
  * - Every quote of a new item appears literally in the cached text of the URL it
  *   cites (citas.ts, the same check the run makes after the merge); one that
  *   does not, or whose document is not cached, leaves the item out. Only with a
@@ -45,7 +49,7 @@
  *
  * The run date is an argument (no clock).
  */
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { PARTY_IDS, sha256, urlCanonica } from './cache.ts';
@@ -138,8 +142,94 @@ export function maxRef(refs: string[]): number {
   return refs.reduce((max, ref) => Math.max(max, ...[...ref.matchAll(/\d+/g)].map((match) => Number(match[0]))), 0);
 }
 
-/** Why a proposal cannot be merged, or undefined. */
-export function motivoRechazo(propuesta: Propuesta, fecha: string, leer?: LectorCache): string | undefined {
+/** Fact-checker → its label → the site's veredicto (the site's VEREDICTO_POR_ETIQUETA). */
+export type Etiquetas = Record<string, Record<string, string>>;
+
+/** Where the site keeps VEREDICTO_POR_ETIQUETA, relative to the site root. */
+export const RUTA_ETIQUETAS = ['apps', '29n', 'src', 'lib', 'equidad.ts'] as const;
+
+/** A label stated in a bulo's matiz (the site's equidad.ts, ETIQUETA). */
+const ETIQUETA = /^(.+?) lo califica de «([^»]+)»\./;
+
+/**
+ * The object literal after `VEREDICTO_POR_ETIQUETA` in the text of the site's
+ * equidad.ts, without running it: keys bare or in single or double quotes,
+ * string values, comments and trailing commas allowed. Undefined when it is
+ * not there or does not parse.
+ */
+export function leerEtiquetas(fuente: string): Etiquetas | undefined {
+  const inicio = /VEREDICTO_POR_ETIQUETA\b[^=]*=\s*/.exec(fuente);
+  if (!inicio) return undefined;
+  const tokens: string[] = [];
+  const valores: (string | undefined)[] = [];
+  let i = inicio.index + inicio[0].length;
+  let nivel = 0;
+  while (i < fuente.length) {
+    const c = fuente[i]!;
+    if (/\s/.test(c)) i++;
+    else if (fuente.startsWith('//', i)) i = fuente.indexOf('\n', i) === -1 ? fuente.length : fuente.indexOf('\n', i);
+    else if (fuente.startsWith('/*', i)) i = fuente.indexOf('*/', i) === -1 ? fuente.length : fuente.indexOf('*/', i) + 2;
+    else if (c === "'" || c === '"') {
+      let valor = '';
+      let j = i + 1;
+      for (; j < fuente.length && fuente[j] !== c; j++) valor += fuente[j] === '\\' ? fuente[++j] : fuente[j];
+      if (j >= fuente.length) return undefined;
+      tokens.push('s');
+      valores.push(valor);
+      i = j + 1;
+    } else if (/[\p{L}_$]/u.test(c)) {
+      const palabra = /^[\p{L}\p{N}_$]+/u.exec(fuente.slice(i))![0];
+      tokens.push('s');
+      valores.push(palabra);
+      i += palabra.length;
+    } else if ('{}:,'.includes(c)) {
+      tokens.push(c);
+      valores.push(undefined);
+      i++;
+      if (c === '{') nivel++;
+      if (c === '}' && --nivel === 0) break;
+    } else return undefined;
+  }
+  let k = 0;
+  const objeto = (hoja: boolean): Record<string, unknown> | undefined => {
+    if (tokens[k++] !== '{') return undefined;
+    const salida: Record<string, unknown> = {};
+    while (tokens[k] !== '}') {
+      if (tokens[k] !== 's' || tokens[k + 1] !== ':') return undefined;
+      const clave = valores[k]!;
+      k += 2;
+      if (hoja) {
+        if (tokens[k] !== 's') return undefined;
+        salida[clave] = valores[k++];
+      } else {
+        const dentro = objeto(true);
+        if (!dentro) return undefined;
+        salida[clave] = dentro;
+      }
+      if (tokens[k] === ',') k++;
+      else if (tokens[k] !== '}') return undefined;
+    }
+    k++;
+    return salida;
+  };
+  const tabla = objeto(false) as Etiquetas | undefined;
+  return tabla && Object.keys(tabla).length ? tabla : undefined;
+}
+
+/** Why a bulo's stated fact-checker label does not fit the site's table, or undefined (the site's equidad.ts, checkEtiquetas). */
+export function motivoEtiqueta(item: Objeto, etiquetas: Etiquetas): string | undefined {
+  if (!item.bulo || typeof item.matiz !== 'string') return undefined;
+  const match = ETIQUETA.exec(item.matiz);
+  if (!match) return undefined;
+  const [, verificador, etiqueta] = match;
+  const esperado = Object.hasOwn(etiquetas, verificador!) && Object.hasOwn(etiquetas[verificador!]!, etiqueta!) ? etiquetas[verificador!]![etiqueta!] : undefined;
+  if (esperado === undefined) return `${verificador} «${etiqueta}»: etiqueta sin correspondencia en VEREDICTO_POR_ETIQUETA (${RUTA_ETIQUETAS.join('/')}): añádela en el sitio y repite desde preparar`;
+  if (item.veredicto !== esperado) return `${verificador} «${etiqueta}» corresponde al veredicto ${esperado}, no ${String(item.veredicto)}`;
+  return undefined;
+}
+
+/** Why a proposal cannot be merged, or undefined. Without `etiquetas`, a bulo's fact-checker label is not checked. */
+export function motivoRechazo(propuesta: Propuesta, fecha: string, leer?: LectorCache, etiquetas?: Etiquetas): string | undefined {
   if (!(PARTY_IDS as readonly string[]).includes(propuesta.partido)) return `partido desconocido "${propuesta.partido}"`;
   if (propuesta.destino !== undefined && propuesta.destino !== 'partido') return `destino desconocido "${String(propuesta.destino)}"`;
   if (!(SECCIONES as readonly string[]).includes(propuesta.seccion)) return `sección desconocida "${propuesta.seccion}"`;
@@ -156,6 +246,9 @@ export function motivoRechazo(propuesta: Propuesta, fecha: string, leer?: Lector
   if (!ESTADOS.includes(item.estado as string)) return `estado "${String(item.estado)}" no publicable`;
   if (item.estado === 'PARCIAL' && (typeof item.matiz !== 'string' || !item.matiz.trim())) return 'PARCIAL sin matiz';
   if (item.bulo === true && item.estado !== 'VERIFICADO') return `bulo con estado ${String(item.estado)}: los elementos de bulos son VERIFICADO`;
+  if (propuesta.seccion === 'cambios' && (!esTexto(item.antes) || !esTexto(item.ahora))) return 'cambios: antes y ahora son texto; sus fuentes van en fuentes';
+  const etiqueta = etiquetas ? motivoEtiqueta(item, etiquetas) : undefined;
+  if (etiqueta) return etiqueta;
   // The quotes citas.ts finds in a party file, for this item alone; without a cache reader, only their length.
   const citas = extraerCitas({ secciones: [{ id: propuesta.seccion, items: [{ ...item, ref: 'nuevo' }] }] });
   const problema = comprobarCitas(citas, leer ?? (() => undefined)).find((p) => leer !== undefined || p.tipo === 'larga');
@@ -400,6 +493,14 @@ async function escribirJson(ruta: string, datos: unknown) {
   await writeFile(ruta, `${JSON.stringify(datos, null, 2)}\n`);
 }
 
+/** The site's label table, read as text (never run); undefined, with one aviso line, when it cannot be read. */
+function etiquetasDelSitio(sitio: string): Etiquetas | undefined {
+  const ruta = join(sitio, ...RUTA_ETIQUETAS);
+  const tabla = existsSync(ruta) ? leerEtiquetas(readFileSync(ruta, 'utf8')) : undefined;
+  if (!tabla) console.error(`aviso: no se pudo leer VEREDICTO_POR_ETIQUETA de ${RUTA_ETIQUETAS.join('/')}; las etiquetas de los verificadores no se comprueban al fusionar (el build del sitio sí las comprueba)`);
+  return tabla;
+}
+
 /**
  * Applies the proposals of `carpeta` to the site at `sitio`. With `escribir:
  * false` it only returns the plan. Files without additions are not touched.
@@ -412,6 +513,8 @@ export async function fusionar(opciones: {
   leer?: LectorCache;
   /** Whether a URL may back a published item (citas.ts, citableEn): with it, a proposal naming any other URL is refused, and quotes are checked only against citable documents. */
   citable?: (url: string) => boolean;
+  /** The site's VEREDICTO_POR_ETIQUETA; read from the site's equidad.ts when not given. */
+  etiquetas?: Etiquetas;
 }): Promise<Plan> {
   if (!ISO.test(opciones.fecha)) throw new Error(`fecha no es ISO: ${opciones.fecha}`);
   const plan: Plan = { fecha: opciones.fecha, cambios: [], rechazados: [] };
@@ -420,6 +523,7 @@ export async function fusionar(opciones: {
   const { citable, leer: leerCache } = opciones;
   // A quote counts only in a document on a registered host (or one the owner supplied).
   const leer = leerCache && citable ? (url: string) => (citable(url) ? leerCache(url) : undefined) : leerCache;
+  const etiquetas = opciones.etiquetas ?? etiquetasDelSitio(opciones.sitio);
   for (const entrada of await leerPropuestas(opciones.carpeta)) {
     const esPerfil = isObjeto(entrada.propuesta) && entrada.propuesta.destino === 'perfil';
     const ajena = citable ? urlsEn(entrada.propuesta).find((url) => !citable(url)) : undefined;
@@ -429,7 +533,7 @@ export async function fusionar(opciones: {
         ? `${ajena}: host sin registrar en fuentes.json; no se publica sin revisión`
         : esPerfil
           ? motivoRechazoPerfil(entrada.propuesta as PropuestaPerfil)
-          : motivoRechazo(entrada.propuesta as unknown as Propuesta, opciones.fecha, leer);
+          : motivoRechazo(entrada.propuesta as unknown as Propuesta, opciones.fecha, leer, etiquetas);
     if (motivo) plan.rechazados.push({ archivo: entrada.archivo, indice: entrada.indice, motivo });
     else if (esPerfil) dePerfil.push(entrada as (typeof dePerfil)[number]);
     else dePartido.push(entrada as (typeof dePartido)[number]);

@@ -1,8 +1,8 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { SECCIONES, clavesDe, fusionar, huella, maxRef, motivoRechazo, normalizar, ordenarItem } from './fusionar.ts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SECCIONES, clavesDe, fusionar, huella, leerEtiquetas, maxRef, motivoRechazo, normalizar, ordenarItem } from './fusionar.ts';
 
 let raiz: string;
 let sitio: string;
@@ -180,10 +180,12 @@ describe('fusionar', () => {
   });
 
   it('writes held items to the top-level en_espera with their seccion, and dedups against them', async () => {
-    await writeFile(join(carpeta, 'a.json'), JSON.stringify([propuesta('pp', 'cambios', 'Pendiente de contraste.', 'https://medio.es/espera', { en_espera: true })]));
+    const enEspera = propuesta('pp', 'cambios', 'Pendiente de contraste.', 'https://medio.es/espera', { en_espera: true });
+    Object.assign(enEspera.item, { antes: 'Antes.', ahora: 'Ahora.' });
+    await writeFile(join(carpeta, 'a.json'), JSON.stringify([enEspera]));
     await fusionar({ sitio, carpeta, fecha: '2026-11-10' });
     const pp = JSON.parse(await leer('pp'));
-    expect(pp.en_espera).toEqual([{ ref: '51', texto: 'Pendiente de contraste.', estado: 'VERIFICADO', fuentes: [{ medio: 'Medio', url: 'https://medio.es/espera' }], seccion: 'cambios' }]);
+    expect(pp.en_espera).toEqual([{ ref: '51', texto: 'Pendiente de contraste.', estado: 'VERIFICADO', antes: 'Antes.', ahora: 'Ahora.', fuentes: [{ medio: 'Medio', url: 'https://medio.es/espera' }], seccion: 'cambios' }]);
     expect(pp.secciones.find((s: { id: string }) => s.id === 'cambios').items).toEqual([]);
     const segundo = await fusionar({ sitio, carpeta, fecha: '2026-11-10' });
     expect(segundo.cambios[0]).toMatchObject({ añadidos: [], duplicados: 1 });
@@ -316,5 +318,100 @@ describe('fusionar: perfiles', () => {
       'documento: procedencia.via "proxy" no admitida',
     ]);
     expect(await readFile(rutaPerfil('pp'), 'utf8')).toBe(original);
+  });
+});
+
+/** The site's VEREDICTO_POR_ETIQUETA as equidad.ts writes it on 14 Nov 2026 (literal copy, parsed as text). */
+const EQUIDAD = `import type { Veredicto } from './veredictos';
+
+export const VEREDICTO_POR_ETIQUETA: Record<string, Record<string, Veredicto>> = {
+  // Labels seen on the published findings; add a label here before using it in a matiz.
+  'Maldita.es': { Falso: 'Engañoso', Alerta: 'Engañoso', Verdadero: 'Respaldado', Contexto: 'Matizable' },
+  Newtral: { Falso: 'Engañoso' },
+  Verificat: { "T'ho expliquem": 'Matizable', 'No comprovable': 'Sin datos' },
+};
+
+const ETIQUETA = /^(.+?) lo califica de «([^»]+)»\\./;
+`;
+
+describe('the shape and labels the site build checks, caught at the merge for every party', () => {
+  const FECHA = '2026-11-14';
+  const etiquetas = leerEtiquetas(EQUIDAD)!;
+  const cambio = (partido: string, antes: unknown, ahora: unknown) => {
+    const p = propuesta(partido, 'cambios', 'Cambia de postura sobre el peaje.', 'https://medio.es/peaje', { pregunta: 'Q5' });
+    Object.assign(p.item, { antes, ahora });
+    return p as never;
+  };
+  const bulo = (partido: string, matiz: string, veredicto: string) =>
+    propuesta(partido, 'verificacion', 'Newtral desmiente el vídeo.', 'https://newtral.es/x', {
+      pregunta: 'Q6',
+      item: { texto: 'Newtral desmiente el vídeo.', estado: 'VERIFICADO', matiz, bulo: true, veredicto, fuentes: [{ medio: 'Newtral', url: 'https://newtral.es/x' }] },
+    }) as never;
+
+  it('reads the table from the text of equidad.ts, with single- and double-quoted keys', () => {
+    expect(etiquetas).toEqual({
+      'Maldita.es': { Falso: 'Engañoso', Alerta: 'Engañoso', Verdadero: 'Respaldado', Contexto: 'Matizable' },
+      Newtral: { Falso: 'Engañoso' },
+      Verificat: { "T'ho expliquem": 'Matizable', 'No comprovable': 'Sin datos' },
+    });
+    expect(leerEtiquetas('export const OTRA = {};')).toBeUndefined();
+    expect(leerEtiquetas('export const VEREDICTO_POR_ETIQUETA = { Newtral: { Falso: Engañoso() } };')).toBeUndefined();
+  });
+
+  it('refuses a cambios item whose antes or ahora is not text, the same for pp and vox', () => {
+    const objeto = { texto: 'Antes defendía el peaje.', fuente: 'https://medio.es/peaje' };
+    const pp = motivoRechazo(cambio('pp', objeto, 'Ahora lo rechaza.'), FECHA);
+    expect(pp).toBe('cambios: antes y ahora son texto; sus fuentes van en fuentes');
+    expect(motivoRechazo(cambio('vox', objeto, 'Ahora lo rechaza.'), FECHA)).toBe(pp);
+    expect(motivoRechazo(cambio('vox', 'Antes lo defendía.', objeto), FECHA)).toBe(pp);
+    expect(motivoRechazo(cambio('pp', 'Antes lo defendía.', ' '), FECHA)).toBe(pp);
+    expect(motivoRechazo(cambio('pp', 'Antes lo defendía.', 'Ahora lo rechaza.'), FECHA)).toBeUndefined();
+  });
+
+  it('checks a stated fact-checker label against the table: mapped and right, unmapped, wrong veredicto', () => {
+    expect(motivoRechazo(bulo('pp', 'Newtral lo califica de «Falso».', 'Engañoso'), FECHA, undefined, etiquetas)).toBeUndefined();
+    expect(motivoRechazo(bulo('vox', "Verificat lo califica de «T'ho expliquem».", 'Matizable'), FECHA, undefined, etiquetas)).toBeUndefined();
+    const sinTabla = 'Newtral «Bulo»: etiqueta sin correspondencia en VEREDICTO_POR_ETIQUETA (apps/29n/src/lib/equidad.ts): añádela en el sitio y repite desde preparar';
+    expect(motivoRechazo(bulo('pp', 'Newtral lo califica de «Bulo».', 'Engañoso'), FECHA, undefined, etiquetas)).toBe(sinTabla);
+    expect(motivoRechazo(bulo('vox', 'Newtral lo califica de «Bulo».', 'Engañoso'), FECHA, undefined, etiquetas)).toBe(sinTabla);
+    expect(motivoRechazo(bulo('vox', 'Newtral lo califica de «Falso».', 'Matizable'), FECHA, undefined, etiquetas)).toBe('Newtral «Falso» corresponde al veredicto Engañoso, no Matizable');
+    // A matiz without a stated label, and no table at all, are not checked.
+    expect(motivoRechazo(bulo('pp', 'Según el relato de Newtral.', 'Matizable'), FECHA, undefined, etiquetas)).toBeUndefined();
+    expect(motivoRechazo(bulo('pp', 'Newtral lo califica de «Bulo».', 'Engañoso'), FECHA)).toBeUndefined();
+  });
+
+  it('fusionar reads the table from the site, rejects on the usual path, and never writes the site file', async () => {
+    const lib = join(sitio, 'apps', '29n', 'src', 'lib');
+    await mkdir(lib, { recursive: true });
+    await writeFile(join(lib, 'equidad.ts'), EQUIDAD);
+    const objeto = { texto: 'Antes defendía el peaje.', fuente: 'https://medio.es/peaje' };
+    await writeFile(
+      join(carpeta, 'a.json'),
+      JSON.stringify([bulo('pp', 'Newtral lo califica de «Falso».', 'Engañoso'), bulo('vox', 'Newtral lo califica de «Bulo».', 'Engañoso'), cambio('pp', objeto, 'Ahora lo rechaza.'), cambio('vox', objeto, 'Ahora lo rechaza.')]),
+    );
+    const aviso = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const plan = await fusionar({ sitio, carpeta, fecha: FECHA, escribir: false });
+    expect(aviso).not.toHaveBeenCalled();
+    aviso.mockRestore();
+    expect(plan.rechazados.map((r) => [r.indice, r.motivo.split(':')[0]])).toEqual([
+      [1, 'Newtral «Bulo»'],
+      [2, 'cambios'],
+      [3, 'cambios'],
+    ]);
+    expect(plan.cambios.map((c) => [c.partido, c.añadidos.length])).toEqual([['pp', 1]]);
+    expect(await readFile(join(lib, 'equidad.ts'), 'utf8')).toBe(EQUIDAD);
+  });
+
+  it('without equidad.ts, skips the label check with one aviso line (the site build still makes it)', async () => {
+    await writeFile(join(carpeta, 'a.json'), JSON.stringify([bulo('vox', 'Newtral lo califica de «Bulo».', 'Engañoso')]));
+    const aviso = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const plan = await fusionar({ sitio, carpeta, fecha: FECHA, escribir: false });
+    expect(aviso).toHaveBeenCalledTimes(1);
+    expect(String(aviso.mock.calls[0]![0])).toMatch(/^aviso: no se pudo leer VEREDICTO_POR_ETIQUETA/);
+    aviso.mockRestore();
+    expect(plan.rechazados).toEqual([]);
+    // Given explicitly, the table is used and nothing is read.
+    const conTabla = await fusionar({ sitio, carpeta, fecha: FECHA, escribir: false, etiquetas: leerEtiquetas(EQUIDAD) });
+    expect(conTabla.rechazados.map((r) => r.motivo)).toEqual([expect.stringMatching(/sin correspondencia/)]);
   });
 });

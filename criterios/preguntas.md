@@ -33,7 +33,7 @@ Dos secciones responden a dos preguntas, y lo que las separa ya está en los dat
 - **Q2, `lema-y-frases`**: las palabras del propio partido. Un titular del medio no es una frase del partido.
 - **Q3 y Q6, `verificacion`**: decide quién habla. Una afirmación del partido, de su candidato o de sus dirigentes es Q3 (`afirmacion`), aunque la verificación la declare falsa: **nunca es un bulo**. Un bulo es lo que otros dicen o hacen circular sobre el partido (Q6, `bulo: true`) y sale solo de la búsqueda igual de bulos.
 - **Q4, `historial`**: hacen falta pruebas de **los dos lados**, la promesa o el anuncio y el resultado. Con uno solo, no es historial. Una causa judicial nunca es Q4.
-- **Q5, `cambios`**: `antes` y `ahora` son del **mismo actor**, sobre el mismo asunto, y muestran un cambio real, cada uno con su fuente. Dos actores distintos, o la misma posición dicha dos veces, no son un cambio.
+- **Q5, `cambios`**: `antes` y `ahora` son del **mismo actor**, sobre el mismo asunto, y muestran un cambio real, cada uno con su fuente. `antes` y `ahora` son texto plano, y las fuentes de los dos van en `fuentes[]` del elemento. Dos actores distintos, o la misma posición dicha dos veces, no son un cambio.
 - **Q6, `criticos-defensores`**: personas u organizaciones con nombre, solo desde la búsqueda igual; la `postura` (`critico` o `defensor`) corresponde a lo que dicen. Análisis de medios, editoriales y columnas no cuentan.
 - **Q7, `encuestas`**: la fuente es la empresa demoscópica o el medio que encargó la encuesta, no un medio que la reproduce. Desde el 24 nov 2026 no se añaden encuestas (veda electoral).
 - **Q8, causas**: se guardan en `historial` y salen solo de la búsqueda igual de `causas`, con su `busqueda`, como hasta ahora (ver [equidad](equidad.md)).

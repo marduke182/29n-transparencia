@@ -110,6 +110,13 @@ export const ESQUEMA_CLASIFICACION_RESPUESTA: Esquema = {
   additionalProperties: false,
 };
 
+/**
+ * A proposed item: open, except that `antes` and `ahora` (the `cambios`
+ * section) are plain text, the same for every party; their sources go in
+ * `fuentes`.
+ */
+const ITEM: Esquema = { type: 'object', properties: { antes: texto, ahora: texto } };
+
 /** The structured output of each pass. */
 export const ESQUEMAS = {
   // The search session returns each subagent's reply as it came, for the file the task names.
@@ -133,7 +140,7 @@ export const ESQUEMAS = {
     required: ['hechos', 'descartados', 'avisos'],
     properties: {
       // A later facts batch may add parties to a fact already written today with just {hecho, partidos}.
-      hechos: lista({ type: 'object', required: ['hecho', 'partidos'], properties: { hecho: texto, pregunta: { enum: PREGUNTAS }, seccion: { enum: SECCIONES }, partidos: lista(texto), item: { type: 'object' }, fuentes: lista({ type: 'object' }), motivo: texto } }),
+      hechos: lista({ type: 'object', required: ['hecho', 'partidos'], properties: { hecho: texto, pregunta: { enum: PREGUNTAS }, seccion: { enum: SECCIONES }, partidos: lista(texto), item: ITEM, fuentes: lista({ type: 'object' }), motivo: texto } }),
       descartados: lista({ type: 'object', required: ['doc_id', 'motivo'], properties: { doc_id: texto, motivo: texto } }),
       avisos: lista(texto),
     },
@@ -144,7 +151,7 @@ export const ESQUEMAS = {
     required: ['partido', 'propuestas', 'decisiones', 'objeciones_hechos', 'hosts_sin_registrar', 'avisos'],
     properties: {
       partido: { enum: ['frente-amplio', 'pp', 'psoe', 'vox'] },
-      propuestas: lista({ type: 'object', required: ['partido'], properties: { partido: texto, pregunta: { enum: [...PREGUNTAS, null] }, seccion: texto, item: { type: 'object' }, en_espera: { type: 'boolean' } } }),
+      propuestas: lista({ type: 'object', required: ['partido'], properties: { partido: texto, pregunta: { enum: [...PREGUNTAS, null] }, seccion: texto, item: ITEM, en_espera: { type: 'boolean' } } }),
       decisiones: lista({ type: 'object', required: ['decision', 'motivo'], properties: { url: textoONulo, doc_id: textoONulo, decision: { enum: ['propuesto', 'descartado', 'ya_publicado'] }, motivo: texto } }),
       objeciones_hechos: lista({ type: 'object', required: ['hecho', 'motivo'], properties: { hecho: texto, motivo: texto } }),
       hosts_sin_registrar: lista(texto),
