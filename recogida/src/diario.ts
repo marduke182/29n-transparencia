@@ -2325,7 +2325,8 @@ async function main(args: string[]): Promise<number> {
           if (!v || !llamada) return;
           const { porSalida, rechazadas } = respuestasQueCuentan(lista(v.respuestas) as { salida: string; respuesta: string }[], new Set(salidasBusqueda(llamada.fuentes, llamada.iguales)));
           for (const r of rechazadas) process.stdout.write(`salida no admitida en la llamada ${n + 1}: ${JSON.stringify(r).slice(0, 200)}\n`);
-          for (const [salida, { contenido, valida }] of porSalida) {
+          for (const [salida, { contenido, valida, pieDescartado }] of porSalida) {
+            if (pieDescartado !== undefined) process.stdout.write(`aviso del modelo: ${salida}: la respuesta traía una lista de fuentes después del JSON; se descartó (${pieDescartado.split('\n').length} líneas)\n`);
             if (valida && existsSync(join(ejecucion, `${salida}.error.txt`))) rmSync(join(ejecucion, `${salida}.error.txt`));
             escribir(valida ? salida : `${salida}.error.txt`, contenido);
             guardadas++;

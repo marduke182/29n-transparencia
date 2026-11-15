@@ -17,6 +17,7 @@ import {
   promptsAdjudicacion,
   promptsBusqueda,
   promptsHechos,
+  respuestaBusqueda,
   respuestasQueCuentan,
   terminosNeutrales,
   textoDocumento,
@@ -280,5 +281,33 @@ describe('búsqueda en llamadas pequeñas', () => {
     expect(porSalida.get('busqueda/b.json')).toEqual({ contenido: '{"emisor": "b"}\n', valida: true });
     expect(porSalida.get('busqueda/c.json')!.valida).toBe(false);
     expect(rechazadas).toEqual(['../../etc/x']);
+  });
+
+  describe('respuestaBusqueda with a trailing Sources footer', () => {
+    const json = '{"emisor": "a", "nota": "llaves } y \\" dentro"}';
+    it('accepts a complete JSON object followed by a Sources list and drops the list', () => {
+      const r = respuestaBusqueda(`${json}\n\nSources:\n- [Titulo](https://example.com/a)\n- [Otro](https://example.com/b)\n`);
+      expect(r.valida).toBe(true);
+      expect(r.contenido).toBe(`${json}\n`);
+      expect(r.pieDescartado).toContain('example.com/b');
+    });
+    it('accepts Fuentes: with numbered items', () => {
+      expect(respuestaBusqueda(`${json}\nFuentes:\n1. a\n\n2) b`).valida).toBe(true);
+    });
+    it('does not flag a clean reply', () => {
+      expect(respuestaBusqueda(json).pieDescartado).toBeUndefined();
+    });
+    it('still fails with arbitrary prose after the JSON', () => {
+      const r = respuestaBusqueda(`${json}\n\nEspero que sirva.`);
+      expect(r.valida).toBe(false);
+      expect(r.pieDescartado).toBeUndefined();
+    });
+    it('still fails when Sources: is followed by prose', () => {
+      expect(respuestaBusqueda(`${json}\n\nSources:\n- [T](https://example.com)\nEsto es texto suelto.`).valida).toBe(false);
+      expect(respuestaBusqueda(`${json}\n\nSources:\nSolo prosa.`).valida).toBe(false);
+    });
+    it('still fails when prose precedes the JSON', () => {
+      expect(respuestaBusqueda(`Aqui va: ${json}\n\nSources:\n- a`).valida).toBe(false);
+    });
   });
 });

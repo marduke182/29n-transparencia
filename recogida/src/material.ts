@@ -514,19 +514,55 @@ export function promptsBusqueda(base: string, fuentes: readonly TareaBusqueda[],
   return { prompts, lotes: llamadas.map((l, i) => ({ documentos: [], salidas: salidasBusqueda(l.fuentes, l.iguales), caracteres: prompts[i]!.length })) };
 }
 
-/** A reply as the search session returned it, without a surrounding ``` fence: its file, and whether it is valid JSON (else it goes to <salida>.error.txt). */
-export function respuestaBusqueda(texto: string): { contenido: string; valida: boolean } {
+/** The end (exclusive) of the JSON object that starts at texto[0], or -1 if it never closes. */
+function finDeObjeto(texto: string): number {
+  let profundidad = 0;
+  let enCadena = false;
+  for (let i = 0; i < texto.length; i++) {
+    const c = texto[i];
+    if (enCadena) {
+      if (c === '\\') i++;
+      else if (c === '"') enCadena = false;
+    } else if (c === '"') enCadena = true;
+    else if (c === '{') profundidad++;
+    else if (c === '}' && --profundidad === 0) return i + 1;
+  }
+  return -1;
+}
+
+/** Whether the text is only a "Sources:" / "Fuentes:" line followed by markdown list lines and blank lines. */
+function esPieDeFuentes(resto: string): boolean {
+  const lineas = resto.trim().split('\n');
+  if (!/^(?:sources|fuentes):\s*$/i.test(lineas[0]!.trim())) return false;
+  return lineas.slice(1).every((l) => l.trim() === '' || /^\s*(?:[-*+]|\d+[.)])\s+\S/.test(l));
+}
+
+/**
+ * A reply as the search session returned it, without a surrounding ``` fence: its file, and whether it is valid JSON (else it goes to <salida>.error.txt).
+ * A complete JSON object followed only by a "Sources:" / "Fuentes:" list is accepted with the list dropped (`pieDescartado` says so); any other trailing text is not.
+ */
+export function respuestaBusqueda(texto: string): { contenido: string; valida: boolean; pieDescartado?: string } {
   const sinCerco = texto.trim().replace(/^```(?:json)?\s*\n?/, '').replace(/\n?```\s*$/, '');
   try {
     return { contenido: `${sinCerco.trim()}\n`, valida: esObjeto(JSON.parse(sinCerco)) };
   } catch {
+    const inicio = sinCerco.trim();
+    const fin = inicio.startsWith('{') ? finDeObjeto(inicio) : -1;
+    if (fin > 0 && esPieDeFuentes(inicio.slice(fin))) {
+      try {
+        const json = inicio.slice(0, fin);
+        if (esObjeto(JSON.parse(json))) return { contenido: `${json}\n`, valida: true, pieDescartado: inicio.slice(fin).trim() };
+      } catch {
+        // falls through: the reply is not valid
+      }
+    }
     return { contenido: texto, valida: false };
   }
 }
 
 /** The reply that counts for each answer file of one call: the last valid one, else the last one (saved as .error.txt); only the call's own files. */
-export function respuestasQueCuentan(respuestas: readonly { salida: string; respuesta: string }[], admitidas: ReadonlySet<string>): { porSalida: Map<string, { contenido: string; valida: boolean }>; rechazadas: string[] } {
-  const porSalida = new Map<string, { contenido: string; valida: boolean }>();
+export function respuestasQueCuentan(respuestas: readonly { salida: string; respuesta: string }[], admitidas: ReadonlySet<string>): { porSalida: Map<string, { contenido: string; valida: boolean; pieDescartado?: string }>; rechazadas: string[] } {
+  const porSalida = new Map<string, { contenido: string; valida: boolean; pieDescartado?: string }>();
   const rechazadas: string[] = [];
   for (const r of respuestas) {
     if (!admitidas.has(r.salida)) {
