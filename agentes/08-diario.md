@@ -238,7 +238,7 @@ Your material comes below. It may be one part of the day's material: decide only
 - CRITERIOS: the written criteria (preguntas.md, verificacion.md, enlaces.md, neutralidad.md, equidad.md).
 - FUENTES (the source registry: emisor nombre, hosts and tipo), BUSQUEDAS (the equal searches of busquedas.json as your party sees them), PERFIL if your party has one, HECHOS (the shared facts of the day, already written for every party).
 - FICHA COMPLETA EN UNA LÍNEA POR ELEMENTO: every item of the current sheet (ref, section, source URLs), held ones too. A source URL already there means the sheet already has something from that document: check it before proposing, so you do not repeat the same claim (the run lists such a proposal for review; it still goes through).
-- FICHA: the current sheet in short (its card, pending matters, discarded items) with the full items of the sections this part touches.
+- FICHA: the current sheet in short (its card, pending matters, discarded items) with the full items of the sections this part touches; their source URLs are in the line of the same ref above.
 - Each DOCUMENTO <doc_id>: its meta, its `clasificacion` for your party (a hint, not an order: sometimes too strict or wrong), its `resultados_equidad` (the results of your party's equal searches that point at it, if any) and its whole cached text.
 - Each RESULTADO DE LA BÚSQUEDA IGUAL with no cached document: the result as the search returned it.
 - You have no tools and no web access. Work only from this material. A source that is not in it cannot be checked: say so in decisiones.

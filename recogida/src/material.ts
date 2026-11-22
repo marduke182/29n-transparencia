@@ -169,7 +169,10 @@ const urlsDe = (i: Objeto) => lista(i.fuentes).flatMap((f) => (esObjeto(f) && ty
  * A party sheet in short: its card (candidate, slogan and its source), its
  * pending matters, its discarded items (ref, state, reason) and, of the
  * sections in `secciones` (all when omitted), each item's ref, text, state,
- * shared-fact key, search id and source URLs; held items likewise.
+ * shared-fact key and search id; held items likewise. Not the source URLs:
+ * every adjudication prompt has them, for every item, in `fichaCompacta` (by
+ * ref), and repeating them here filled the fixed context of a large section
+ * past MAX_PROMPT on its own (PP «temas», 22 Nov: 487 573 characters).
  */
 export function fichaResumida(ficha: unknown, secciones?: ReadonlySet<string>): Objeto {
   if (!esObjeto(ficha)) return {};
@@ -183,7 +186,6 @@ export function fichaResumida(ficha: unknown, secciones?: ReadonlySet<string>): 
     ...(i.hecho ? { hecho: i.hecho } : {}),
     ...(i.busqueda ? { busqueda: i.busqueda } : {}),
     ...(i.postura ? { postura: i.postura } : {}),
-    fuentes: urlsDe(i),
   });
   const tarjeta = esObjeto(ficha.tarjeta) ? { candidato: ficha.tarjeta.candidato, lema: ficha.tarjeta.lema, fuente_lema: ficha.tarjeta.fuente_lema } : undefined;
   return {

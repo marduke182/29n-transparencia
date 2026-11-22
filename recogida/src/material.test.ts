@@ -113,7 +113,7 @@ describe('resúmenes de la ficha, el perfil, las búsquedas y los hechos', () =>
     });
     expect((todo.tarjeta as object)).not.toHaveProperty('que_propone');
     expect((todo.items as { ref: string }[]).map((i) => i.ref)).toEqual(['1', '2', '3']);
-    expect(todo.items).toContainEqual({ ref: '1', seccion: 'temas', texto: 'Propone A.', estado: 'PARCIAL', matiz: 'Según Medio.', fuentes: ['https://medio.es/a'] });
+    expect(todo.items).toContainEqual({ ref: '1', seccion: 'temas', texto: 'Propone A.', estado: 'PARCIAL', matiz: 'Según Medio.' });
     const solo = fichaResumida(FICHA, new Set(['criticos-defensores']));
     expect((solo.items as { ref: string }[]).map((i) => i.ref)).toEqual(['3']);
     expect((solo.en_espera as { ref: string }[]).map((i) => i.ref)).toEqual(['4']);
@@ -214,6 +214,22 @@ describe('lotes de los juicios', () => {
     // Without the cap's pressure the batches are the same as before: room for documents decides.
     const ligera = promptsAdjudicacion('BASE', material(docs));
     expect(ligera.lotes.map((l) => l.documentos.length)).toEqual([6, 6]);
+  });
+
+  it('does not repeat in FICHA the source URLs the one-line sheet already carries, so a large section still leaves room for documents', () => {
+    // As on 22 Nov: PP's fixed context with the full «temas» items was 487 573 characters, over MAX_PROMPT before any
+    // document, because every item's source URLs were in the one-line sheet and again in FICHA.
+    const url = (n: number, k: number) => `https://medio.es/una-noticia-con-una-ruta-bastante-larga-como-las-reales/${n}/${k}?origen=portada`;
+    const items = Array.from({ length: 320 }, (_, n) => ({ ref: `x${n}`, texto: 'Texto de un elemento de la ficha. '.repeat(12), estado: 'PARCIAL', fuentes: Array.from({ length: 5 }, (_, k) => ({ url: url(n, k), medio: 'Medio' })) }));
+    const fichaTemas = { ...FICHA, secciones: [...FICHA.secciones, { id: 'temas', items }] };
+    const docs: MaterialAdjudicacion['documentos'] = Array.from({ length: 4 }, (_, n) => ({ id: `t${n}`, meta: { url: `https://medio.es/t${n}` }, texto: 'v'.repeat(30_000), clasificacion: { relevante: true, seccion: 'temas' }, resultados: [] }));
+    const r = promptsAdjudicacion('BASE', { ...material(docs), ficha: fichaTemas });
+    expect(r.prompts.filter((p) => p.length > MAX_PROMPT)).toEqual([]);
+    expect(r.lotes.flatMap((l) => l.documentos).sort()).toEqual(['t0', 't1', 't2', 't3']);
+    // No document is cut into parts and every prompt still has every URL of the sheet, once.
+    expect(r.prompts.join('').split('v'.repeat(30_000)).length - 1).toBe(4);
+    for (const p of r.prompts) expect(p.split(url(7, 3)).length - 1).toBe(1);
+    expect((fichaResumida(fichaTemas, new Set(['temas'])).items as object[])[0]).not.toHaveProperty('fuentes');
   });
 
   it('starts every adjudication batch with the same context, the whole sheet in one line per item included', () => {
