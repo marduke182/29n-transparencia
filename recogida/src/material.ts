@@ -15,7 +15,9 @@
  * - Shared facts are batched by event (`eventoDe`), never split inside an
  *   event unless the event alone does not fit.
  * - An adjudication batch carries only the sheet sections its pieces touch, so
- *   the fixed context stays small for every party.
+ *   the fixed context stays small for every party. A section too large to
+ *   leave RESERVA_DOCUMENTOS_ADJUDICACION for documents comes lighter, by size
+ *   alone and so by the same rule for the four parties.
  * - The search runs in small calls: the four parties of one kind of equal
  *   search together, then the source tasks a few at a time.
  */
@@ -46,6 +48,20 @@ export const OBJETIVO_JUICIO = 400_000;
 export const ESPACIO_DOCUMENTOS_ADJUDICACION = 250_000;
 /** Characters of any prompt at most: a larger one is not sent (the call is skipped and the gate decides). */
 export const MAX_PROMPT = 480_000;
+/**
+ * Characters an adjudication batch of one sheet section always keeps for
+ * documents: a section whose full items would leave less (with the common
+ * context) comes lighter (`FormaSeccion`), the same rule for the four parties.
+ */
+export const RESERVA_DOCUMENTOS_ADJUDICACION = 40_000;
+/**
+ * How a section's items come in an adjudication's FICHA, fullest first: whole;
+ * without matiz (texto, estado, keys: enough to see the same claim and pick
+ * the section); or only in the one-line sheet every batch has (ref, section,
+ * source URLs).
+ */
+export const FORMAS_SECCION = ['completa', 'sin_matiz', 'solo_en_una_linea'] as const;
+export type FormaSeccion = (typeof FORMAS_SECCION)[number];
 /** Characters of one document above which it is reduced to a party-neutral excerpt. */
 export const MAX_DOCUMENTO = 250_000;
 /** Characters on each side of a term kept in an excerpt. */
@@ -148,6 +164,23 @@ export const seccionJson = (nombre: string, valor: unknown) => `${nombre} (JSON)
 export const seccionNoFiable = (nombre: string, valor: unknown) => `${nombre}:\n${datosNoFiables(nombre, typeof valor === 'string' ? valor : JSON.stringify(valor, null, 1))}`;
 
 /**
+ * JSON with one element of each list per line (a top-level list and the lists
+ * of a top-level object), the rest without indentation: as readable as the
+ * indented form for long lists of records, without its whitespace (a third of
+ * BUSQUEDAS on 26 Nov). Valid JSON.
+ */
+export function jsonPorLineas(valor: unknown): string {
+  const lineas = (v: unknown[]) => (v.length ? `[\n${v.map((x) => JSON.stringify(x)).join(',\n')}\n]` : '[]');
+  if (Array.isArray(valor)) return lineas(valor);
+  if (!esObjeto(valor)) return JSON.stringify(valor) ?? 'null';
+  const campos = Object.entries(valor).filter(([, v]) => v !== undefined);
+  return `{\n${campos.map(([k, v]) => `${JSON.stringify(k)}: ${Array.isArray(v) ? lineas(v) : JSON.stringify(v)}`).join(',\n')}\n}`;
+}
+
+/** An untrusted section as `seccionNoFiable`, its JSON one list element per line (`jsonPorLineas`): the adjudication's large sections. */
+export const seccionNoFiablePorLineas = (nombre: string, valor: unknown) => seccionNoFiable(nombre, jsonPorLineas(valor));
+
+/**
  * One cached document as a prompt block: its meta, what refers to it (`extra`)
  * and its text, as untrusted data. A part of a split document (`parte`, "k de
  * n") keeps its real doc_id in META and says its part in its own field.
@@ -173,16 +206,22 @@ const urlsDe = (i: Objeto) => lista(i.fuentes).flatMap((f) => (esObjeto(f) && ty
  * every adjudication prompt has them, for every item, in `fichaCompacta` (by
  * ref), and repeating them here filled the fixed context of a large section
  * past MAX_PROMPT on its own (PP «temas», 22 Nov: 487 573 characters).
+ *
+ * A section in `formas` may come lighter (`FormaSeccion`): its items without
+ * matiz, or none (only its lines in `fichaCompacta`); the sheet then lists it
+ * in `secciones_sin_matiz` or `secciones_solo_en_una_linea`.
  */
-export function fichaResumida(ficha: unknown, secciones?: ReadonlySet<string>): Objeto {
+export function fichaResumida(ficha: unknown, secciones?: ReadonlySet<string>, formas: Readonly<Record<string, FormaSeccion>> = {}): Objeto {
   if (!esObjeto(ficha)) return {};
-  const vale = (s: unknown) => secciones === undefined || secciones.has(String(s));
+  const forma = (s: unknown) => formas[String(s)] ?? 'completa';
+  const vale = (s: unknown) => (secciones === undefined || secciones.has(String(s))) && forma(s) !== 'solo_en_una_linea';
+  const reducidas = (f: FormaSeccion) => Object.keys(formas).filter((s) => formas[s] === f && (secciones === undefined || secciones.has(s))).sort(comparar);
   const item = (seccion: unknown, i: Objeto) => ({
     ref: i.ref,
     seccion,
     texto: i.texto,
     estado: i.estado,
-    ...(i.matiz ? { matiz: i.matiz } : {}),
+    ...(i.matiz && forma(seccion) === 'completa' ? { matiz: i.matiz } : {}),
     ...(i.hecho ? { hecho: i.hecho } : {}),
     ...(i.busqueda ? { busqueda: i.busqueda } : {}),
     ...(i.postura ? { postura: i.postura } : {}),
@@ -195,6 +234,8 @@ export function fichaResumida(ficha: unknown, secciones?: ReadonlySet<string>): 
     pendientes: lista(ficha.pendientes),
     descartados: lista(ficha.descartados).flatMap((d) => (esObjeto(d) ? [{ ref: d.ref, estado: d.estado, motivo: d.motivo }] : [])),
     secciones_incluidas: secciones === undefined ? 'todas' : [...secciones].sort(comparar),
+    ...(reducidas('sin_matiz').length ? { secciones_sin_matiz: reducidas('sin_matiz') } : {}),
+    ...(reducidas('solo_en_una_linea').length ? { secciones_solo_en_una_linea: reducidas('solo_en_una_linea') } : {}),
     items: lista(ficha.secciones).flatMap((s) => (esObjeto(s) && vale(s.id) ? lista(s.items).flatMap((i) => (esObjeto(i) ? [item(s.id, i)] : [])) : [])),
     en_espera: lista(ficha.en_espera).flatMap((i) => (esObjeto(i) && vale(i.seccion) ? [item(i.seccion, i)] : [])),
   };
@@ -233,6 +274,28 @@ export function busquedasDelPartido(registro: unknown, partido: PartyId): Objeto
   });
 }
 
+/**
+ * The searches of `busquedasDelPartido` with each distinct query written once:
+ * `consultas` maps an id (c1, c2… in order of first use) to the query, and
+ * each run lists the ids of its queries, in order. Nothing is lost: the same
+ * templates run every day, so on 26 Nov 20 distinct queries filled about a
+ * third of BUSQUEDAS, repeated over 50 runs.
+ */
+export function busquedasConConsultasUnaVez(busquedas: readonly Objeto[]): { consultas: Record<string, unknown>; busquedas: Objeto[] } {
+  const ids = new Map<string, string>();
+  const consultas: Record<string, unknown> = {};
+  const idDe = (c: unknown) => {
+    const clave = JSON.stringify(c);
+    let id = ids.get(clave);
+    if (id === undefined) {
+      ids.set(clave, (id = `c${ids.size + 1}`));
+      consultas[id] = c;
+    }
+    return id;
+  };
+  return { consultas, busquedas: busquedas.map((b) => ({ ...b, consultas: lista(b.consultas).map(idDe) })) };
+}
+
 /** The shared facts already published, from the four sheets: one entry per key, with every party that carries it. */
 export function hechosPublicados(fichas: Partial<Record<PartyId, unknown>>): Objeto[] {
   const porClave = new Map<string, Objeto & { partidos: string[] }>();
@@ -265,6 +328,8 @@ export interface LotePrompt {
   resultados?: string[];
   grupos?: string[];
   secciones?: string[];
+  /** The touched sections that came lighter than whole in FICHA (adjudication), with their form. */
+  formas?: Record<string, FormaSeccion>;
   salidas?: string[];
   /** Characters at the start of the prompt that are the same in every batch of the pass (the cacheable part). */
   comun?: number;
@@ -446,6 +511,14 @@ export interface MaterialAdjudicacion {
  * sheet in one line per item (`fichaCompacta`); then, for the batch only, the
  * full items of the sections it touches, and its pieces. Every piece, and so
  * every equal-search result, is in exactly one batch.
+ *
+ * On 26 Nov the fixed context of PSOE and PP with their «temas» items alone
+ * passed MAX_PROMPT, so no batching could save those prompts (and every
+ * document was cut by the whole sheet's size). Now: the large sections go one
+ * record per line, the search queries once; a section whose full items would
+ * leave less than RESERVA_DOCUMENTOS_ADJUDICACION comes without matiz, or only
+ * in the one-line sheet (`FormaSeccion`, recorded in the batch); and a
+ * document is split only by the fixed context of its own sections.
  */
 export function promptsAdjudicacion(base: string, m: MaterialAdjudicacion, objetivo = ESPACIO_DOCUMENTOS_ADJUDICACION): Prompts {
   const recortes: Recorte[] = [];
@@ -453,23 +526,73 @@ export function promptsAdjudicacion(base: string, m: MaterialAdjudicacion, objet
     [...new Set([...(clasificacion && typeof clasificacion.seccion === 'string' ? [clasificacion.seccion] : []), ...resultados.map((r) => SECCION_DE_TIPO[String(r.tipo)] ?? '')].filter(Boolean))].sort(comparar);
   const urls = (resultados: Objeto[]) => [...new Set(resultados.map((r) => String(r.url)))].sort(comparar);
   const perfil = perfilResumido(m.perfil);
+  // The large sections one record per line, without the indentation, and each search query once: the same data, smaller.
+  // HECHOS is the day's shared facts only (what the prompt describes and rule 8 needs), not the facts pass's own
+  // discarded documents and notices: those are another call's reasoning about this batch's documents.
   const comun = [
     `CRITERIOS:\n${m.criterios}`,
     seccionJson('FUENTES', fuentesResumidas(m.fuentes)),
-    seccionNoFiable('BUSQUEDAS', busquedasDelPartido(m.busquedas, m.partido)),
-    ...(perfil ? [seccionNoFiable('PERFIL', perfil)] : []),
-    seccionNoFiable('HECHOS', m.hechos ?? { hechos: [] }),
+    seccionNoFiablePorLineas('BUSQUEDAS', busquedasConConsultasUnaVez(busquedasDelPartido(m.busquedas, m.partido))),
+    ...(perfil ? [seccionNoFiablePorLineas('PERFIL', perfil)] : []),
+    seccionNoFiablePorLineas('HECHOS', { hechos: esObjeto(m.hechos) ? lista(m.hechos.hechos) : [] }),
     seccionNoFiable('FICHA COMPLETA EN UNA LÍNEA POR ELEMENTO', fichaCompacta(m.ficha).map((i) => JSON.stringify(i)).join('\n')),
   ].join('\n\n');
-  const fijoDe = (secciones: ReadonlySet<string>) => `${comun}\n\n${seccionNoFiable('FICHA', fichaResumida(m.ficha, secciones))}`;
-  const fijoMax = base.length + AVISO_DATOS.length + fijoDe(new Set(SECCIONES_FICHA)).length + 8;
+  const largo = (fijo: string) => base.length + AVISO_DATOS.length + fijo.length + 8;
+  const clave = (secciones: ReadonlySet<string>) => [...secciones].sort(comparar).join(',');
+  const fijoCon = (secciones: ReadonlySet<string>, formas: Readonly<Record<string, FormaSeccion>>) => `${comun}\n\n${seccionNoFiablePorLineas('FICHA', fichaResumida(m.ficha, secciones, formas))}`;
+  // The form of each section's items: the fullest with which the fixed context of a batch of that section alone leaves
+  // RESERVA_DOCUMENTOS_ADJUDICACION for documents (the same rule for the four parties: only size decides).
+  const limite = MAX_PROMPT - RESERVA_DOCUMENTOS_ADJUDICACION;
+  const pesos = new Map<string, number>();
+  const peso = (s: string, f: FormaSeccion) => {
+    const k = `${s}|${f}`;
+    let n = pesos.get(k);
+    if (n === undefined) {
+      const r = fichaResumida(m.ficha, new Set([s]), { [s]: f });
+      pesos.set(k, (n = JSON.stringify([r.items, r.en_espera]).length));
+    }
+    return n;
+  };
+  /** From `formas`, the largest section that can be lighter, one step lighter (ties by name), until `cabe`; deterministic. */
+  const aligerar = (secciones: ReadonlySet<string>, desde: Readonly<Record<string, FormaSeccion>>, cabe: (largoFijo: number) => boolean) => {
+    const formas: Record<string, FormaSeccion> = { ...desde };
+    const forma = (s: string) => formas[s] ?? 'completa';
+    while (!cabe(largo(fijoCon(secciones, formas)))) {
+      const s = [...secciones].filter((x) => forma(x) !== 'solo_en_una_linea').sort((a, b) => peso(b, forma(b)) - peso(a, forma(a)) || comparar(a, b))[0];
+      if (s === undefined) break;
+      formas[s] = FORMAS_SECCION[FORMAS_SECCION.indexOf(forma(s)) + 1]!;
+    }
+    return formas;
+  };
+  const formaSola = new Map<string, FormaSeccion>();
+  const formasDe = (secciones: ReadonlySet<string>) => {
+    const formas: Record<string, FormaSeccion> = {};
+    for (const s of secciones) {
+      let f = formaSola.get(s);
+      if (f === undefined) formaSola.set(s, (f = aligerar(new Set([s]), {}, (n) => n <= limite)[s] ?? 'completa'));
+      if (f !== 'completa') formas[s] = f;
+    }
+    return formas;
+  };
+  // The fixed context a batch of these sections has with each section in its own form: what batching counts, so
+  // batches never share a prompt at the cost of a lighter section.
+  const largoFijo = new Map<string, number>();
+  const fijoPrompt = (secciones: ReadonlySet<string>) => {
+    const k = clave(secciones);
+    let n = largoFijo.get(k);
+    if (n === undefined) largoFijo.set(k, (n = largo(fijoCon(secciones, formasDe(secciones)))));
+    return n;
+  };
+  // A document that touches several sections may still not leave the reserve: its sections get lighter for it alone.
+  const fijoMinimo = (secciones: ReadonlySet<string>) => largo(fijoCon(secciones, aligerar(secciones, formasDe(secciones), (n) => n <= limite)));
   const piezas: Pieza[] = [
     ...m.documentos.flatMap((doc) => {
       const { texto, recorte } = textoDocumento(doc, m.terminos);
       if (recorte) recortes.push(recorte);
       const secciones = seccionesDe(doc.clasificacion, doc.resultados);
       const extra = { ...(doc.clasificacion ? { clasificacion: doc.clasificacion } : {}), ...(doc.resultados.length ? { resultados_equidad: doc.resultados } : {}) };
-      return bloquesDocumento(doc.id, doc.meta, texto, extra, fijoMax, MAX_PROMPT, ESPACIO_DOCUMENTOS_ADJUDICACION).map((bloque, k) => ({ id: k ? `${doc.id}#${k + 1}` : doc.id, bloque, grupo: doc.id, secciones, resultados: k ? [] : urls(doc.resultados), orden: secciones[0] ?? '~', clasificado: doc.clasificacion !== undefined }));
+      // Split only by the fixed context the document will have (its own sections), never by the whole sheet's.
+      return bloquesDocumento(doc.id, doc.meta, texto, extra, fijoMinimo(new Set(secciones)), MAX_PROMPT, ESPACIO_DOCUMENTOS_ADJUDICACION).map((bloque, k) => ({ id: k ? `${doc.id}#${k + 1}` : doc.id, bloque, grupo: doc.id, secciones, resultados: k ? [] : urls(doc.resultados), orden: secciones[0] ?? '~', clasificado: doc.clasificacion !== undefined }));
     }),
     ...m.resultadosSueltos.map((r) => {
       const secciones = seccionesDe(undefined, [r]);
@@ -483,16 +606,15 @@ export function promptsAdjudicacion(base: string, m: MaterialAdjudicacion, objet
     .map(({ orden: _orden, ...pieza }) => pieza);
   // The room for documents is the target; the whole prompt (fixed context of the sections the batch touches included)
   // is the hard cap, so a party with a large fixed context gets a batch more instead of a prompt that is not sent.
-  const largoFijo = new Map<string, number>();
-  const fijoPrompt = (secciones: ReadonlySet<string>) => {
-    const clave = [...secciones].sort(comparar).join(',');
-    let n = largoFijo.get(clave);
-    if (n === undefined) largoFijo.set(clave, (n = base.length + AVISO_DATOS.length + fijoDe(secciones).length + 8));
-    return n;
-  };
   const lotes = lotesDePiezas(piezas, () => 0, objetivo, { fijo: fijoPrompt, max: MAX_PROMPT });
   const grupos = lotes.length ? lotes : [[]];
-  const prompts = grupos.map((lote) => promptLote(base, fijoDe(new Set(lote.flatMap((p) => p.secciones))), lote.map((p) => p.bloque)));
+  const formasLote = grupos.map((lote) => {
+    const secciones = new Set(lote.flatMap((p) => p.secciones));
+    const piezasLote = lote.reduce((n, p) => n + p.bloque.length + 2, 0);
+    // Only a batch of one piece can be over the cap here (batching counts the rest): its sections get lighter until it fits.
+    return { secciones, formas: aligerar(secciones, formasDe(secciones), (n) => n + piezasLote <= MAX_PROMPT) };
+  });
+  const prompts = grupos.map((lote, i) => promptLote(base, fijoCon(formasLote[i]!.secciones, formasLote[i]!.formas), lote.map((p) => p.bloque)));
   return {
     prompts,
     lotes: grupos.map((lote, i) => ({
@@ -500,6 +622,7 @@ export function promptsAdjudicacion(base: string, m: MaterialAdjudicacion, objet
       clasificados: [...new Set(lote.filter((p) => p.clasificado).map((p) => p.id.replace(/#\d+$/, '')))],
       resultados: lote.flatMap((p) => p.resultados),
       secciones: [...new Set(lote.flatMap((p) => p.secciones))].sort(comparar),
+      ...(Object.keys(formasLote[i]!.formas).length ? { formas: formasLote[i]!.formas } : {}),
       comun: base.length + AVISO_DATOS.length + comun.length + 4,
       caracteres: prompts[i]!.length,
     })),
@@ -507,8 +630,6 @@ export function promptsAdjudicacion(base: string, m: MaterialAdjudicacion, objet
   };
 }
 
-/** The sheet sections (fusionar.ts SECCIONES): the most a batch can touch. */
-const SECCIONES_FICHA = ['candidatura', 'lema-y-frases', 'temas', 'por-escrito', 'verificacion', 'historial', 'cambios', 'criticos-defensores', 'encuestas'];
 
 // ---------------------------------------------------------------- search
 

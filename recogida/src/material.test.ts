@@ -5,8 +5,10 @@ import {
   MAX_DOCUMENTO,
   MAX_PROMPT,
   bloqueDocumento,
+  busquedasConConsultasUnaVez,
   busquedasDelPartido,
   eventoDe,
+  jsonPorLineas,
   extractoNeutral,
   fichaResumida,
   hechosPublicados,
@@ -133,6 +135,34 @@ describe('resúmenes de la ficha, el perfil, las búsquedas y los hechos', () =>
     expect(busquedasDelPartido(registro, 'vox')[0]).toMatchObject({ resultados: 2, nota_partido: 'nota vox', hallazgos: [] });
   });
 
+  it('writes each distinct search query once, and each run lists its queries by id, in order', () => {
+    const q = (n: number) => ({ plantilla: `q${n} {partido}`, motor: 'WebSearch', dominios: [] });
+    const r = busquedasConConsultasUnaVez([{ id: 'a', consultas: [q(1), q(2)] }, { id: 'b', consultas: [q(2), q(3)] }, { id: 'c' }]);
+    expect(r).toEqual({ consultas: { c1: q(1), c2: q(2), c3: q(3) }, busquedas: [{ id: 'a', consultas: ['c1', 'c2'] }, { id: 'b', consultas: ['c2', 'c3'] }, { id: 'c', consultas: [] }] });
+  });
+
+  it('writes JSON one list element per line, the same data', () => {
+    const valor = { a: 1, lista: [{ x: 1 }, { y: [2, 3] }], vacia: [], objeto: { z: 'é' }, nada: undefined };
+    const texto = jsonPorLineas(valor);
+    expect(JSON.parse(texto)).toEqual(JSON.parse(JSON.stringify(valor)));
+    expect(texto.split('\n')).toEqual(['{', '"a": 1,', '"lista": [', '{"x":1},', '{"y":[2,3]}', '],', '"vacia": [],', '"objeto": {"z":"é"}', '}']);
+    expect(JSON.parse(jsonPorLineas([1, 'b']))).toEqual([1, 'b']);
+    expect(jsonPorLineas('x')).toBe('"x"');
+  });
+
+  it('gives a section of the sheet without matiz, or only in the one-line sheet, when asked, and says so', () => {
+    const sinMatiz = fichaResumida(FICHA, new Set(['temas', 'encuestas']), { temas: 'sin_matiz' });
+    expect(sinMatiz.items).toContainEqual({ ref: '1', seccion: 'temas', texto: 'Propone A.', estado: 'PARCIAL' });
+    expect(sinMatiz.secciones_sin_matiz).toEqual(['temas']);
+    expect(sinMatiz).not.toHaveProperty('secciones_solo_en_una_linea');
+    const linea = fichaResumida(FICHA, new Set(['temas', 'criticos-defensores']), { 'criticos-defensores': 'solo_en_una_linea', encuestas: 'sin_matiz' });
+    expect((linea.items as { ref: string }[]).map((i) => i.ref)).toEqual(['1']);
+    expect(linea.en_espera).toEqual([]);
+    expect(linea.secciones_solo_en_una_linea).toEqual(['criticos-defensores']);
+    // A form for a section the batch does not touch is not listed.
+    expect(linea).not.toHaveProperty('secciones_sin_matiz');
+  });
+
   it('lists each published shared fact once, with every party that carries it', () => {
     const otra = { ...FICHA, id: 'vox', secciones: [{ id: 'encuestas', items: [{ ref: '9', texto: 'Encuesta B.', estado: 'VERIFICADO', hecho: 'encuesta-b', fuentes: [{ url: 'https://medio.es/b' }] }] }] };
     expect(hechosPublicados({ pp: FICHA, vox: otra })).toEqual([{ hecho: 'encuesta-b', seccion: 'encuestas', texto: 'Encuesta B.', estado: 'VERIFICADO', fuentes: ['https://medio.es/b'], partidos: ['pp', 'vox'] }]);
@@ -230,6 +260,107 @@ describe('lotes de los juicios', () => {
     expect(r.prompts.join('').split('v'.repeat(30_000)).length - 1).toBe(4);
     for (const p of r.prompts) expect(p.split(url(7, 3)).length - 1).toBe(1);
     expect((fichaResumida(fichaTemas, new Set(['temas'])).items as object[])[0]).not.toHaveProperty('fuentes');
+  });
+
+  // As on 26 Nov (PSOE): BUSQUEDAS ~115 000 characters (50 runs, the same 20 queries every day), PERFIL ~23 000, HECHOS
+  // ~44 000, the one-line sheet ~98 000 and the full «temas» items ~235 000: the fixed context of a «temas» batch was
+  // over MAX_PROMPT before any document, and every document was cut by the size of the whole sheet.
+  const url26 = (n: number, k: number) => `https://medio.es/una-noticia-con-una-ruta-bastante-larga-como-las-reales-del-dia/${n}/${k}?origen=portada`;
+  const fichaDe = (temas: number, frases = 13) => ({
+    ...FICHA,
+    secciones: [
+      { id: 'temas', items: Array.from({ length: temas }, (_, n) => ({ ref: `t${n}`, texto: `Texto del elemento t${n}. ${'Dijo algo en un acto de campaña. '.repeat(frases)}`, estado: 'PARCIAL', matiz: `Matiz del elemento t${n}. ${'Según el relato de un medio. '.repeat(12)}`, fuentes: [0, 1, 2].map((k) => ({ url: url26(n, k), medio: 'Medio' })) })) },
+      { id: 'encuestas', items: Array.from({ length: 40 }, (_, n) => ({ ref: `e${n}`, texto: `Encuesta e${n}. ${'Estimación de voto. '.repeat(10)}`, estado: 'VERIFICADO', matiz: `Matiz de la encuesta e${n}.`, fuentes: [{ url: `https://medio.es/encuesta/${n}`, medio: 'Medio' }] })) },
+      ...FICHA.secciones.filter((s) => s.id === 'criticos-defensores'),
+    ],
+  });
+  const material26 = (temas: number, documentos: MaterialAdjudicacion['documentos'], sueltos: Record<string, unknown>[] = [], frases = 13): MaterialAdjudicacion => {
+    const consultas = Array.from({ length: 20 }, (_, n) => ({ plantilla: `{partido} consulta ${n} ${'con términos de búsqueda '.repeat(4)}`, motor: 'WebSearch', dominios: ['democrata.es', 'eldiario.es', 'vozpopuli.com', 'cronista.com'] }));
+    const tipos = ['criticos', 'defensores', 'bulos', 'causas'];
+    const busquedas = Array.from({ length: 50 }, (_, n) => ({
+      id: `diario-2026-11-${String(n % 26).padStart(2, '0')}-${tipos[n % 4]}`,
+      tipo: tipos[n % 4],
+      fecha: '2026-11-10',
+      periodo: { desde: '2026-10-05', hasta: '2026-11-10' },
+      consultas: consultas.slice((n % 4) * 5, (n % 4) * 5 + 5),
+      resultados: { pp: 1, psoe: 2 },
+      nota: 'Una consulta limitada a cuatro dominios. '.repeat(12),
+      notas: { psoe: 'Nota del partido. '.repeat(15) },
+      hallazgos: { psoe: [{ url: `https://medio.es/h${n}`, publicado: [] }] },
+    }));
+    return {
+      ...material(documentos, sueltos),
+      partido: 'psoe',
+      criterios: 'Criterio escrito. '.repeat(2_000),
+      ficha: fichaDe(temas, frases),
+      perfil: { partido: 'psoe', limites: ['Límite del perfil. '.repeat(50)], documentos: [], propuestas: Array.from({ length: 60 }, (_, n) => ({ id: `p${n}`, tema: 'Tema', texto: 'Propuesta del programa. '.repeat(14) })), mensajes: [] },
+      busquedas: { busquedas },
+      hechos: { hechos: Array.from({ length: 13 }, (_, n) => ({ hecho: `hecho-${n}`, item: { texto: 'Un hecho compartido del día. '.repeat(60) } })), descartados: Array.from({ length: 71 }, (_, n) => ({ doc_id: `x${n}`, motivo: 'No es un hecho compartido. '.repeat(6) })), avisos: [] },
+    };
+  };
+
+  it('keeps every adjudication prompt under MAX_PROMPT when the fixed context with one section is over it (26 Nov)', () => {
+    const res = (url: string, tipo: string) => ({ url, tipo, busqueda: `diario-2026-11-26-${tipo}`, quien: 'X' });
+    const doc = (id: string, seccion: string | undefined, resultados: Record<string, unknown>[] = []) => ({ id, meta: { url: `https://medio.es/${id}` }, texto: `${id} ${'v'.repeat(20_000)}`, ...(seccion ? { clasificacion: { relevante: true, seccion } } : {}), resultados });
+    const docs: MaterialAdjudicacion['documentos'] = [
+      ...Array.from({ length: 30 }, (_, n) => doc(`t${String(n).padStart(2, '0')}`, 'temas')),
+      ...Array.from({ length: 6 }, (_, n) => doc(`e${n}`, 'encuestas')),
+      doc('c1', 'criticos-defensores', [res('https://medio.es/c1', 'criticos')]),
+      doc('c2', undefined, [res('https://medio.es/c2', 'defensores'), res('https://medio.es/c2', 'criticos')]),
+      doc('n1', undefined),
+    ];
+    const m = material26(290, docs, [res('https://otro.es/x', 'bulos')]);
+    const r = promptsAdjudicacion('BASE', m);
+    // The old fixed context with the full «temas» items: over the cap on its own.
+    const viejo = r.lotes[0]!.comun! + JSON.stringify(fichaResumida(m.ficha, new Set(['temas'])), null, 1).length;
+    expect(viejo).toBeGreaterThan(MAX_PROMPT);
+    expect(r.prompts.filter((p) => p.length > MAX_PROMPT)).toEqual([]);
+    for (const [n, lote] of r.lotes.entries()) expect(lote.caracteres).toBe(r.prompts[n]!.length);
+    // Every document, classified document and equal-search result in exactly one batch, whole (none cut into parts).
+    expect(r.lotes.flatMap((l) => l.documentos).sort()).toEqual(docs.map((d) => d.id).sort());
+    expect(r.lotes.flatMap((l) => l.clasificados ?? []).sort()).toEqual(docs.filter((d) => d.clasificacion).map((d) => d.id).sort());
+    expect(r.lotes.flatMap((l) => l.resultados ?? []).sort()).toEqual(['https://medio.es/c1', 'https://medio.es/c2', 'https://otro.es/x']);
+    const todo = r.prompts.join('');
+    for (const d of docs) expect(todo.split(`"doc_id":"${d.id}"`).length - 1).toBe(1);
+    expect(todo).not.toContain('(parte ');
+    // The same context first in every batch (the prompt cache), the whole sheet in one line per item included.
+    const comun = r.lotes[0]!.comun!;
+    for (const p of r.prompts) expect(p.slice(0, comun)).toBe(r.prompts[0]!.slice(0, comun));
+    for (const p of r.prompts) expect(p).toContain(url26(289, 2));
+    // A «temas» batch keeps every item's text, without its matiz, and says so; a small section keeps its matiz.
+    const temas = r.lotes.findIndex((l) => l.secciones!.includes('temas'));
+    expect(r.lotes[temas]!.formas).toEqual({ temas: 'sin_matiz' });
+    expect(r.prompts[temas]).toContain('Texto del elemento t289.');
+    expect(r.prompts[temas]).not.toContain('Matiz del elemento');
+    expect(r.prompts[temas]).toContain('"secciones_sin_matiz": [\n"temas"\n]');
+    const encuestas = r.lotes.findIndex((l) => l.secciones!.includes('encuestas') && !l.secciones!.includes('temas'));
+    expect(r.lotes[encuestas]!.formas).toBeUndefined();
+    expect(r.prompts[encuestas]).toContain('Matiz de la encuesta e39.');
+    // Each search query once, and only the shared facts of HECHOS (not the facts pass's discarded documents).
+    expect(r.prompts[0]!.split(`"plantilla":"{partido} consulta 7 `).length - 1).toBe(1);
+    expect(r.prompts[0]).toContain('hecho-12');
+    expect(r.prompts[0]).not.toContain('No es un hecho compartido.');
+    // Deterministic.
+    expect(promptsAdjudicacion('BASE', m)).toEqual(r);
+  });
+
+  it('gives a section that does not fit even without matiz only in the one-line sheet, and never cuts a document by the size of sections it does not touch', () => {
+    const docs: MaterialAdjudicacion['documentos'] = [
+      { id: 't0', meta: { url: 'https://medio.es/t0' }, texto: 'v'.repeat(20_000), clasificacion: { relevante: true, seccion: 'temas' }, resultados: [] },
+      { id: 'e0', meta: { url: 'https://medio.es/e0' }, texto: 'w'.repeat(200_000), clasificacion: { relevante: true, seccion: 'encuestas' }, resultados: [] },
+    ];
+    const r = promptsAdjudicacion('BASE', material26(300, docs, [], 40));
+    expect(r.prompts.filter((p) => p.length > MAX_PROMPT)).toEqual([]);
+    const temas = r.lotes.findIndex((l) => l.documentos.includes('t0'));
+    expect(r.lotes[temas]!.formas).toEqual({ temas: 'solo_en_una_linea' });
+    expect(r.prompts[temas]).toContain('"secciones_solo_en_una_linea": [\n"temas"\n]');
+    expect(r.prompts[temas]).not.toContain('Texto del elemento');
+    // Every «temas» item is still there by ref, section and URL.
+    for (const n of [0, 150, 299]) expect(r.prompts[temas]).toContain(`{"ref":"t${n}","seccion":"temas","fuentes":["${url26(n, 0)}"`);
+    // The 200 000-character poll goes whole: only the fixed context of its own section counts.
+    const poll = r.lotes.findIndex((l) => l.documentos.includes('e0'));
+    expect(r.prompts[poll]!.length - r.prompts[poll]!.lastIndexOf('TEXTO:\n')).toBeGreaterThan(200_000);
+    expect(r.prompts.join('')).not.toContain('(parte ');
   });
 
   it('starts every adjudication batch with the same context, the whole sheet in one line per item included', () => {
